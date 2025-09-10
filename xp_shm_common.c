@@ -7,7 +7,7 @@
 #include <string.h>
 #include <stdio.h>
 
-#ifdef _WIN32
+#if defined(XP_WIN)
     #include <windows.h>
 #else
     #include <unistd.h>

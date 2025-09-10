@@ -10,7 +10,7 @@
 #include <signal.h>
 #include <time.h>
 
-#ifdef _WIN32
+#if defined(XP_WINDOWS) || defined(XP_CYGWIN) || defined(XP_MINGW)
     #include <windows.h>
     #define sleep_ms(x) Sleep(x)
 #else
@@ -31,22 +31,28 @@ int main(int argc, char* argv[]) {
     signal(SIGTERM, signal_handler);
     
     /* Platform detection */
-    const char* platform = 
-        #ifdef _WIN32
-            #ifdef __MINGW32__
-                "MinGW"
-            #elif defined(__CYGWIN__)
-                "Cygwin"
-            #else
-                "Windows"
-            #endif
-        #elif defined(__linux__)
-            "Linux"
-        #elif defined(__APPLE__)
-            "macOS"
+    const char* platform;
+    #if defined(XP_WINDOWS) 
+        #if defined(XP_MINGW)
+            platform = "MinGW_Windows";
+        #elif defined(XP_CYGWIN)
+            platform = "Cygwin_Windows";
         #else
-            "Unknown"
-        #endif;
+            platform = "Windows";
+        #endif
+    #elif defined(XP_LINUX)
+        #if defined(XP_MINGW)
+            platform = "MinGW_Linux";
+        #elif defined(XP_CYGWIN)
+            platform = "Cygwin_Linux";
+        #else
+            platform = "Linux";
+        #endif
+    #elif defined(__APPLE__)
+        platform = "macOS";
+    #else
+        platform = "Unknown";
+    #endif
     
     printf("====================================\n");
     printf("Cross-Platform Producer Starting\n");
@@ -125,13 +131,21 @@ int main(int argc, char* argv[]) {
         snprintf(message_buffer, sizeof(message_buffer),
                  "[%s] Message #%d from %s producer at %s",
                  platform, message_count + 1, channel_name, time_str);
-        
+
+        /* Debug: print initial position information */
+        printf("Initial positions: write_pos=%llu, read_pos=%llu, data_size=%llu\n",
+               header->write_pos, header->read_pos, header->data_size);
+
         /* Send message */
-        err = xp_shm_write(shm, 1, message_buffer, 
-                          strlen(message_buffer) + 1, 5000);
+        size_t msg_len = strlen(message_buffer) + 1;
+        err = xp_shm_write(shm, 1, message_buffer, msg_len, 5000);
         
         if (err == XP_SUCCESS) {
+            /* Calculate and display checksum for debugging */
+            uint32_t checksum = xp_crc32(message_buffer, msg_len);
             printf("Sent: %s\n", message_buffer);
+            printf("  Message length: %zu bytes\n", msg_len);
+            printf("  Message checksum: 0x%08x\n", checksum);
             message_count++;
         } else if (err == XP_ERROR_TIMEOUT) {
             printf("Timeout waiting for space (buffer full)\n");

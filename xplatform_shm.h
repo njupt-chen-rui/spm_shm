@@ -20,14 +20,19 @@ extern "C" {
 #endif
 
 /* Platform detection */
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__WIN32__)
     #define XP_WINDOWS 1
-    #ifdef __CYGWIN__
+    #if defined(__CYGWIN__)
         #define XP_CYGWIN 1
-    #endif
-    #ifdef __MINGW32__
+    #elif defined(__MINGW32__)
         #define XP_MINGW 1
     #endif
+#elif defined(__CYGWIN__)
+    #define XP_LINUX 1
+    #define XP_CYGWIN 1
+#elif defined(__MINGW32__)
+    #define XP_LINUX 1
+    #define XP_MINGW 1
 #elif defined(__linux__)
     #define XP_LINUX 1
 #elif defined(__APPLE__)
@@ -38,7 +43,9 @@ extern "C" {
 
 /* Export/Import macros */
 #ifdef XP_WINDOWS
-    #ifdef XP_SHM_EXPORTS
+    #ifdef XP_CYGWIN
+        #define XP_API __attribute__((visibility("default")))
+    #elif defined(XP_SHM_EXPORTS)
         #define XP_API __declspec(dllexport)
     #else
         #define XP_API __declspec(dllimport)

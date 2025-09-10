@@ -1,0 +1,156 @@
+/**
+ * @file test_xplatform_shm.c
+ * @brief Test program for cross-platform shared memory library
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "xplatform_shm.h"
+
+#define TEST_SHM_NAME "/test_shm"
+#define TEST_DATA_SIZE 1024
+#define TEST_ITERATIONS 10
+
+int main(int argc, char* argv[]) {
+    printf("Cross-Platform Shared Memory Library Test\n");
+    printf("========================================\n\n");
+    
+    xp_shm_handle_t* shm = NULL;
+    xp_error_t err;
+    uint8_t* test_data;
+    uint8_t* read_data;
+    size_t data_size;
+    int passed = 0;
+    int total = 0;
+    
+    /* Test 1: Create shared memory */
+    printf("Test 1: Creating shared memory... ");
+    total++;
+    err = xp_shm_create(&shm, TEST_SHM_NAME, TEST_DATA_SIZE, XP_FLAG_CREATE_NEW);
+    if (err == XP_SUCCESS) {
+        printf("PASSED\n");
+        passed++;
+    } else {
+        printf("FAILED: %s\n", xp_error_string(err));
+        goto cleanup;
+    }
+    
+    /* Test 2: Get pointer to shared memory */
+    printf("Test 2: Getting shared memory pointer... ");
+    total++;
+    test_data = (uint8_t*)xp_shm_get_ptr(shm, &data_size);
+    if (test_data && data_size == TEST_DATA_SIZE) {
+        printf("PASSED\n");
+        passed++;
+    } else {
+        printf("FAILED\n");
+        goto cleanup;
+    }
+    
+    /* Test 3: Write test data */
+    printf("Test 3: Writing test data... ");
+    total++;
+    for (int i = 0; i < 256; i++) {
+        test_data[i] = (uint8_t)i;
+    }
+    err = xp_shm_write(shm, test_data, 256);
+    if (err == XP_SUCCESS) {
+        printf("PASSED\n");
+        passed++;
+    } else {
+        printf("FAILED: %s\n", xp_error_string(err));
+    }
+    
+    /* Test 4: Read test data */
+    printf("Test 4: Reading test data... ");
+    total++;
+    read_data = malloc(256);
+    size_t read_size = 256;
+    err = xp_shm_read(shm, read_data, &read_size);
+    if (err == XP_SUCCESS && read_size == 256) {
+        /* Verify data */
+        int match = 1;
+        for (int i = 0; i < 256; i++) {
+            if (read_data[i] != (uint8_t)i) {
+                match = 0;
+                break;
+            }
+        }
+        if (match) {
+            printf("PASSED\n");
+            passed++;
+        } else {
+            printf("FAILED: Data mismatch\n");
+        }
+    } else {
+        printf("FAILED: %s\n", xp_error_string(err));
+    }
+    free(read_data);
+    
+    /* Test 5: Statistics */
+    printf("Test 5: Getting statistics... ");
+    total++;
+    uint64_t writes, reads;
+    uint32_t usage, consumers;
+    err = xp_shm_get_stats(shm, &writes, &reads, &usage, &consumers);
+    if (err == XP_SUCCESS) {
+        printf("PASSED (Writes: %llu, Reads: %llu, Usage: %u%%, Consumers: %u)\n",
+               (unsigned long long)writes, (unsigned long long)reads, usage, consumers);
+        passed++;
+    } else {
+        printf("FAILED: %s\n", xp_error_string(err));
+    }
+    
+    /* Test 6: Error strings */
+    printf("Test 6: Error strings... ");
+    total++;
+    const char* err_str = xp_error_string(XP_SUCCESS);
+    if (err_str && strcmp(err_str, "Success") == 0) {
+        printf("PASSED\n");
+        passed++;
+    } else {
+        printf("FAILED\n");
+    }
+    
+    /* Test 7: Timestamp */
+    printf("Test 7: Timestamp... ");
+    total++;
+    uint64_t ts1 = xp_get_timestamp_us();
+    xp_sleep_ms(10);
+    uint64_t ts2 = xp_get_timestamp_us();
+    if (ts2 > ts1 && (ts2 - ts1) >= 8000 && (ts2 - ts1) <= 12000) {
+        printf("PASSED\n");
+        passed++;
+    } else {
+        printf("FAILED (ts1=%llu, ts2=%llu, diff=%llu)\n",
+               (unsigned long long)ts1, (unsigned long long)ts2,
+               (unsigned long long)(ts2 - ts1));
+    }
+    
+    /* Test 8: CRC32 */
+    printf("Test 8: CRC32... ");
+    total++;
+    const char* test_str = "Hello, World!";
+    uint32_t crc1 = xp_crc32(test_str, strlen(test_str));
+    uint32_t crc2 = xp_crc32(test_str, strlen(test_str));
+    if (crc1 == crc2 && crc1 != 0) {
+        printf("PASSED (0x%08X)\n", crc1);
+        passed++;
+    } else {
+        printf("FAILED (crc1=0x%08X, crc2=0x%08X)\n", crc1, crc2);
+    }
+    
+cleanup:
+    if (shm) {
+        xp_shm_close(shm);
+    }
+    
+    printf("\nTest Summary\n");
+    printf("============\n");
+    printf("Passed: %d/%d\n", passed, total);
+    printf("Result: %s\n", (passed == total) ? "SUCCESS" : "FAILURE");
+    
+    return (passed == total) ? 0 : 1;
+}

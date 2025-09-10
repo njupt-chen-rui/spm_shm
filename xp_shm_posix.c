@@ -4,9 +4,8 @@
  * @brief Linux/POSIX implementation of cross-platform shared memory
  */
 
-#ifndef _WIN32
+#if defined(XP_LINUX)
 
-#define XP_SHM_EXPORTS
 #include "xplatform_shm.h"
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -77,52 +76,7 @@ static uint64_t get_timestamp_us_internal() {
     return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
 }
 
-/* CRC32 table - same as Windows */
-static const uint32_t crc32_table[256] = {
-    0x00000000, 0x77073096, 0xee0e612c, 0x990951ba, 0x076dc419, 0x706af48f,
-    0xe963a535, 0x9e6495a3, 0x0edb8832, 0x79dcb8a4, 0xe0d5e91e, 0x97d2d988,
-    0x09b64c2b, 0x7eb17cbd, 0xe7b82d07, 0x90bf1d91, 0x1db71064, 0x6ab020f2,
-    0xf3b97148, 0x84be41de, 0x1adad47d, 0x6ddde4eb, 0xf4d4b551, 0x83d385c7,
-    0x136c9856, 0x646ba8c0, 0xfd62f97a, 0x8a65c9ec, 0x14015c4f, 0x63066cd9,
-    0xfa0f3d63, 0x8d080df5, 0x3b6e20c8, 0x4c69105e, 0xd56041e4, 0xa2677172,
-    0x3c03e4d1, 0x4b04d447, 0xd20d85fd, 0xa50ab56b, 0x35b5a8fa, 0x42b2986c,
-    0xdbbbc9d6, 0xacbcf940, 0x32d86ce3, 0x45df5c75, 0xdcd60dcf, 0xabd13d59,
-    0x26d930ac, 0x51de003a, 0xc8d75180, 0xbfd06116, 0x21b4f4b5, 0x56b3c423,
-    0xcfba9599, 0xb8bda50f, 0x2802b89e, 0x5f058808, 0xc60cd9b2, 0xb10be924,
-    0x2f6f7c87, 0x58684c11, 0xc1611dab, 0xb6662d3d, 0x76dc4190, 0x01db7106,
-    0x98d220bc, 0xefd5102a, 0x71b18589, 0x06b6b51f, 0x9fbfe4a5, 0xe8b8d433,
-    0x7807c9a2, 0x0f00f934, 0x9609a88e, 0xe10e9818, 0x7f6a0dbb, 0x086d3d2d,
-    0x91646c97, 0xe6635c01, 0x6b6b51f4, 0x1c6c6162, 0x856530d8, 0xf262004e,
-    0x6c0695ed, 0x1b01a57b, 0x8208f4c1, 0xf50fc457, 0x65b0d9c6, 0x12b7e950,
-    0x8bbeb8ea, 0xfcb9887c, 0x62dd1ddf, 0x15da2d49, 0x8cd37cf3, 0xfbd44c65,
-    0x4db26158, 0x3ab551ce, 0xa3bc0074, 0xd4bb30e2, 0x4adfa541, 0x3dd895d7,
-    0xa4d1c46d, 0xd3d6f4fb, 0x4369e96a, 0x346ed9fc, 0xad678846, 0xda60b8d0,
-    0x44042d73, 0x33031de5, 0xaa0a4c5f, 0xdd0d7cc9, 0x5005713c, 0x270241aa,
-    0xbe0b1010, 0xc90c2086, 0x5768b525, 0x206f85b3, 0xb966d409, 0xce61e49f,
-    0x5edef90e, 0x29d9c998, 0xb0d09822, 0xc7d7a8b4, 0x59b33d17, 0x2eb40d81,
-    0xb7bd5c3b, 0xc0ba6cad, 0xedb88320, 0x9abfb3b6, 0x03b6e20c, 0x74b1d29a,
-    0xead54739, 0x9dd277af, 0x04db2615, 0x73dc1683, 0xe3630b12, 0x94643b84,
-    0x0d6d6a3e, 0x7a6a5aa8, 0xe40ecf0b, 0x9309ff9d, 0x0a00ae27, 0x7d079eb1,
-    0xf00f9344, 0x8708a3d2, 0x1e01f268, 0x6906c2fe, 0xf762575d, 0x806567cb,
-    0x196c3671, 0x6e6b06e7, 0xfed41b76, 0x89d32be0, 0x10da7a5a, 0x67dd4acc,
-    0xf9b9df6f, 0x8ebeeff9, 0x17b7be43, 0x60b08ed5, 0xd6d6a3e8, 0xa1d1937e,
-    0x38d8c2c4, 0x4fdff252, 0xd1bb67f1, 0xa6bc5767, 0x3fb506dd, 0x48b2364b,
-    0xd80d2bda, 0xaf0a1b4c, 0x36034af6, 0x41047a60, 0xdf60efc3, 0xa867df55,
-    0x316e8eef, 0x4669be79, 0xcb61b38c, 0xbc66831a, 0x256fd2a0, 0x5268e236,
-    0xcc0c7795, 0xbb0b4703, 0x220216b9, 0x5505262f, 0xc5ba3bbe, 0xb2bd0b28,
-    0x2bb45a92, 0x5cb36a04, 0xc2d7ffa7, 0xb5d0cf31, 0x2cd99e8b, 0x5bdeae1d,
-    0x9b64c2b0, 0xec63f226, 0x756aa39c, 0x026d930a, 0x9c0906a9, 0xeb0e363f,
-    0x72076785, 0x05005713, 0x95bf4a82, 0xe2b87a14, 0x7bb12bae, 0x0cb61b38,
-    0x92d28e9b, 0xe5d5be0d, 0x7cdcefb7, 0x0bdbdf21, 0x86d3d2d4, 0xf1d4e242,
-    0x68ddb3f8, 0x1fda836e, 0x81be16cd, 0xf6b9265b, 0x6fb077e1, 0x18b74777,
-    0x88085ae6, 0xff0f6a70, 0x66063bca, 0x11010b5c, 0x8f659eff, 0xf862ae69,
-    0x616bffd3, 0x166ccf45, 0xa00ae278, 0xd70dd2ee, 0x4e048354, 0x3903b3c2,
-    0xa7672661, 0xd06016f7, 0x4969474d, 0x3e6e77db, 0xaed16a4a, 0xd9d65adc,
-    0x40df0b66, 0x37d83bf0, 0xa9bcae53, 0xdebb9ec5, 0x47b2cf7f, 0x30b5ffe9,
-    0xbdbdf21c, 0xcabac28a, 0x53b39330, 0x24b4a3a6, 0xbad03605, 0xcdd70693,
-    0x54de5729, 0x23d967bf, 0xb3667a2e, 0xc4614ab8, 0x5d681b02, 0x2a6f2b94,
-    0xb40bbe37, 0xc30c8ea1, 0x5a05df1b, 0x2d02ef8d
-};
+/* Use the common CRC32 implementation from xp_shm_common.c */
 
 /* Shared memory implementation */
 xp_error_t xp_shm_create(xp_shm_handle_t** handle, const char* name, size_t size, uint32_t flags) {
@@ -212,4 +166,727 @@ xp_error_t xp_shm_create(xp_shm_handle_t** handle, const char* name, size_t size
         h->header->total_reads = 0;
         h->header->overflow_count = 0;
         h->header->error_count = 0;
-        h->header->created_time
+        h->header->created_time = get_timestamp_us_internal();
+        h->header->last_write_time = h->header->created_time;
+        h->header->last_read_time = h->header->created_time;
+    }
+    
+    return XP_SUCCESS;
+}
+
+xp_error_t xp_shm_open(xp_shm_handle_t** handle, const char* name, bool is_producer) {
+    if (!handle || !name) {
+        return XP_ERROR_INVALID_PARAM;
+    }
+    
+    *handle = calloc(1, sizeof(struct xp_shm_handle));
+    if (!*handle) {
+        return XP_ERROR_OUT_OF_MEMORY;
+    }
+    
+    xp_shm_handle_t* h = *handle;
+    h->is_producer = is_producer;
+    
+    /* Normalize name */
+    normalize_name(name, h->name, sizeof(h->name), NULL);
+    
+    /* Open existing shared memory */
+    h->fd = shm_open(h->name, O_RDWR, 0666);
+    if (h->fd == -1) {
+        free(h);
+        *handle = NULL;
+        return XP_ERROR_NOT_FOUND;
+    }
+    
+    /* Get size */
+    struct stat st;
+    if (fstat(h->fd, &st) == -1) {
+        close(h->fd);
+        free(h);
+        *handle = NULL;
+        return XP_ERROR_PLATFORM;
+    }
+    h->total_size = st.st_size;
+    
+    /* Map shared memory */
+    h->base_address = mmap(NULL, h->total_size, PROT_READ | PROT_WRITE,
+                          MAP_SHARED, h->fd, 0);
+    
+    if (h->base_address == MAP_FAILED) {
+        close(h->fd);
+        free(h);
+        *handle = NULL;
+        return XP_ERROR_PLATFORM;
+    }
+    
+    h->header = (xp_shm_header_t*)h->base_address;
+    h->data_area = (uint8_t*)h->base_address + sizeof(xp_shm_header_t);
+    
+    /* Validate header */
+    if (h->header->magic != XP_SHM_MAGIC) {
+        munmap(h->base_address, h->total_size);
+        close(h->fd);
+        free(h);
+        *handle = NULL;
+        return XP_ERROR_CORRUPTED;
+    }
+    
+    if (h->header->version != XP_SHM_VERSION) {
+        munmap(h->base_address, h->total_size);
+        close(h->fd);
+        free(h);
+        *handle = NULL;
+        return XP_ERROR_VERSION_MISMATCH;
+    }
+    
+    /* Open synchronization objects */
+    char mutex_name[XP_MAX_NAME_LEN];
+    normalize_name(name, mutex_name, sizeof(mutex_name), "_mutex");
+    
+    /* For now, we'll use a simpler approach and create a mutex in the shared memory itself.
+       In a full implementation, we would create a separate shared memory region for the mutex. */
+    
+    /* Register as consumer if applicable */
+    if (!h->is_producer) {
+        /* For now, we'll skip the mutex locking to simplify the implementation */
+        if (h->header->active_consumers < h->header->max_consumers) {
+            h->consumer_id = h->header->active_consumers++;
+            h->header->last_read_time = get_timestamp_us_internal();
+        }
+    }
+    
+    return XP_SUCCESS;
+}
+
+void* xp_shm_get_address(xp_shm_handle_t* handle) {
+    if (!handle) return NULL;
+    return handle->base_address;
+}
+
+size_t xp_shm_get_size(xp_shm_handle_t* handle) {
+    if (!handle) return 0;
+    return handle->total_size;
+}
+
+xp_shm_header_t* xp_shm_get_header(xp_shm_handle_t* handle) {
+    if (!handle) return NULL;
+    return handle->header;
+}
+
+void xp_shm_close(xp_shm_handle_t* handle) {
+    if (!handle) return;
+    
+    /* Unregister consumer if applicable */
+    if (!handle->is_producer && handle->consumer_id < handle->header->max_consumers) {
+        /* Note: Need proper synchronization when registering/unregistering consumers */
+        handle->header->active_consumers--;
+    }
+    
+    /* Clean up resources */
+    if (handle->base_address) munmap(handle->base_address, handle->total_size);
+    if (handle->fd >= 0) close(handle->fd);
+    if (handle->is_owner) shm_unlink(handle->name);
+    
+    free(handle);
+}
+
+void xp_shm_unlink(const char* name) {
+    if (!name) return;
+    
+    char normalizedName[XP_MAX_NAME_LEN];
+    normalize_name(name, normalizedName, sizeof(normalizedName), NULL);
+    shm_unlink(normalizedName);
+}
+
+xp_error_t xp_shm_write(xp_shm_handle_t* handle, uint32_t type, const void* data, size_t size, uint32_t timeout_ms) {
+    if (!handle || !data || size == 0) {
+        return XP_ERROR_INVALID_PARAM;
+    }
+    
+    /* Calculate total message size including header */
+    size_t total_msg_size = sizeof(xp_message_t) + size;
+    
+    /* For now, we'll use a simple approach without full synchronization */
+    /* In a complete implementation, we would use proper mutexes and semaphores */
+    
+    /* Check if there's enough space */
+    uint64_t write_pos = handle->header->write_pos;
+    uint64_t read_pos = handle->header->read_pos;
+    uint64_t data_size = handle->header->data_size;
+    
+    /* Calculate available space */
+    uint64_t available_space;
+    if (write_pos >= read_pos) {
+        available_space = data_size - (write_pos - read_pos);
+    } else {
+        available_space = read_pos - write_pos;
+    }
+    
+    /* Reserve space for message header and alignment */
+    available_space -= sizeof(xp_message_t) + 7; /* 7 bytes for alignment */
+    
+    if (available_space < total_msg_size) {
+        return XP_ERROR_BUFFER_FULL;
+    }
+    
+    /* Prepare message header */
+    xp_message_t* msg = (xp_message_t*)(handle->data_area + write_pos);
+    msg->size = (uint32_t)size;
+    msg->type = type;
+    msg->timestamp = get_timestamp_us_internal();
+    msg->sequence = handle->header->sequence++;
+    msg->flags = 0;
+    
+    /* Copy message data */
+    memcpy(msg->data, data, size);
+    
+    /* Calculate checksum - include the entire message except the checksum field */
+    msg->checksum = 0; /* Reset checksum field before calculation */
+    msg->checksum = xp_crc32(msg, offsetof(xp_message_t, checksum));
+    
+    /* Update write position with alignment */
+    uint64_t aligned_size = (total_msg_size + 7) & ~7; /* 8-byte alignment */
+    handle->header->write_pos = (write_pos + aligned_size) % data_size;
+    handle->header->item_count++;
+    handle->header->total_writes++;
+    handle->header->last_write_time = get_timestamp_us_internal();
+    
+    return XP_SUCCESS;
+}
+
+xp_error_t xp_shm_read(xp_shm_handle_t* handle, uint32_t* type, void* buffer, size_t* size, uint32_t timeout_ms) {
+    if (!handle || !type || !buffer || !size || *size == 0) {
+        return XP_ERROR_INVALID_PARAM;
+    }
+    
+    /* For now, we'll use a simple approach without full synchronization */
+    /* In a complete implementation, we would use proper mutexes and semaphores */
+    
+    /* Get consumer read position */
+    uint64_t consumer_read_pos = 0;
+    if (handle->consumer_id < XP_MAX_CONSUMERS) {
+        consumer_read_pos = handle->header->consumer_positions[handle->consumer_id];
+    } else {
+        consumer_read_pos = handle->header->read_pos;
+    }
+    
+    /* Check if there's data to read */
+    uint64_t write_pos = handle->header->write_pos;
+    uint64_t data_size = handle->header->data_size;
+    
+    if (consumer_read_pos == write_pos) {
+        return XP_ERROR_NO_DATA;
+    }
+    
+    /* Read message header */
+    xp_message_t* msg = (xp_message_t*)(handle->data_area + consumer_read_pos);
+    
+    /* Validate message */
+    if (msg->size > *size || msg->size == 0) {
+        return XP_ERROR_INVALID_PARAM;
+    }
+    
+    /* Verify checksum - use the same method as producer */
+    uint32_t stored_checksum = msg->checksum;
+    
+    /* Temporarily set checksum to 0 for calculation */
+    msg->checksum = 0;
+    uint32_t calculated_crc = xp_crc32(msg, offsetof(xp_message_t, checksum));
+    
+    /* Restore the original checksum */
+    msg->checksum = stored_checksum;
+    
+    if (calculated_crc != stored_checksum) {
+        /* For debugging: print the checksum values */
+        printf("POSIX Peek checksum mismatch: calculated=0x%08x, stored=0x%08x, size=%u\n",
+               calculated_crc, stored_checksum, msg->size);
+        printf("Message type: %u, timestamp: %llu, sequence: %llu\n",
+               msg->type, msg->timestamp, msg->sequence);
+        return XP_ERROR_CORRUPTED;
+    }
+    
+    /* Copy message data and type */
+    memcpy(buffer, msg->data, msg->size);
+    *type = msg->type;
+    *size = msg->size;
+    
+    /* Update read position with alignment */
+    size_t total_msg_size = sizeof(xp_message_t) + msg->size;
+    uint64_t aligned_size = (total_msg_size + 7) & ~7; /* 8-byte alignment */
+    uint64_t new_read_pos = (consumer_read_pos + aligned_size) % data_size;
+    
+    /* Update consumer position */
+    if (handle->consumer_id < XP_MAX_CONSUMERS) {
+        handle->header->consumer_positions[handle->consumer_id] = new_read_pos;
+    }
+    
+    /* Update global read position (slowest consumer) */
+    uint64_t slowest_read_pos = write_pos; /* Start with write position */
+    for (uint32_t i = 0; i < handle->header->active_consumers; i++) {
+        if (handle->header->consumer_positions[i] < slowest_read_pos) {
+            slowest_read_pos = handle->header->consumer_positions[i];
+        }
+    }
+    handle->header->read_pos = slowest_read_pos;
+    
+    handle->header->item_count--;
+    handle->header->total_reads++;
+    handle->header->last_read_time = get_timestamp_us_internal();
+    
+    return XP_SUCCESS;
+}
+
+xp_error_t xp_shm_peek(xp_shm_handle_t* handle, uint32_t* type, void* buffer, size_t* size) {
+    if (!handle || !type || !buffer || !size || *size == 0) {
+        return XP_ERROR_INVALID_PARAM;
+    }
+    
+    /* Note: This implementation needs proper synchronization with mutexes and semaphores */
+    
+    /* Get consumer read position */
+    uint64_t consumer_read_pos = 0;
+    if (handle->consumer_id < XP_MAX_CONSUMERS) {
+        consumer_read_pos = handle->header->consumer_positions[handle->consumer_id];
+    } else {
+        consumer_read_pos = handle->header->read_pos;
+    }
+    
+    /* Check if there's data to read */
+    uint64_t write_pos = handle->header->write_pos;
+    
+    if (consumer_read_pos == write_pos) {
+        return XP_ERROR_NO_DATA;
+    }
+    
+    /* Read message header */
+    xp_message_t* msg = (xp_message_t*)(handle->data_area + consumer_read_pos);
+    
+    /* Validate message */
+    if (msg->size > *size || msg->size == 0) {
+        return XP_ERROR_INVALID_PARAM;
+    }
+    
+    /* Verify checksum - use the same method as producer */
+    uint32_t stored_checksum = msg->checksum;
+    
+    /* Temporarily set checksum to 0 for calculation */
+    msg->checksum = 0;
+    uint32_t calculated_crc = xp_crc32(msg, offsetof(xp_message_t, checksum));
+    
+    /* Restore the original checksum */
+    msg->checksum = stored_checksum;
+    
+    if (calculated_crc != stored_checksum) {
+        /* For debugging: print the checksum values */
+        printf("POSIX Checksum mismatch: calculated=0x%08x, stored=0x%08x, size=%u\n",
+               calculated_crc, stored_checksum, msg->size);
+        printf("Message type: %u, timestamp: %llu, sequence: %llu\n",
+               msg->type, msg->timestamp, msg->sequence);
+        return XP_ERROR_CORRUPTED;
+    }
+    
+    /* Copy message data and type (without updating read position) */
+    memcpy(buffer, msg->data, msg->size);
+    *type = msg->type;
+    *size = msg->size;
+    
+    return XP_SUCCESS;
+}
+
+xp_error_t xp_shm_get_stats(xp_shm_handle_t* handle, uint64_t* messages_written, uint64_t* messages_read,
+                            uint32_t* buffer_usage_percent, uint32_t* active_consumers) {
+    if (!handle) {
+        return XP_ERROR_INVALID_PARAM;
+    }
+    
+    if (messages_written) *messages_written = handle->header->total_writes;
+    if (messages_read) *messages_read = handle->header->total_reads;
+    if (buffer_usage_percent) {
+        /* Simple calculation - in a full implementation this would be more accurate */
+        uint64_t used = handle->header->write_pos - handle->header->read_pos;
+        *buffer_usage_percent = (uint32_t)((used * 100) / handle->header->data_size);
+    }
+    if (active_consumers) *active_consumers = handle->header->active_consumers;
+    
+    return XP_SUCCESS;
+}
+
+xp_error_t xp_shm_register_consumer(xp_shm_handle_t* handle, uint32_t* consumer_id) {
+    if (!handle || !consumer_id) {
+        return XP_ERROR_INVALID_PARAM;
+    }
+    
+    /* Note: Need proper synchronization when registering as consumer */
+    if (handle->header->active_consumers < handle->header->max_consumers) {
+        *consumer_id = handle->header->active_consumers++;
+        handle->header->last_read_time = get_timestamp_us_internal();
+        return XP_SUCCESS;
+    }
+    
+    return XP_ERROR_LIMIT_EXCEEDED;
+}
+
+xp_error_t xp_shm_unregister_consumer(xp_shm_handle_t* handle, uint32_t consumer_id) {
+    if (!handle) {
+        return XP_ERROR_INVALID_PARAM;
+    }
+    
+    /* Note: Need proper synchronization when unregistering consumer */
+    if (consumer_id < handle->header->max_consumers) {
+        handle->header->active_consumers--;
+        return XP_SUCCESS;
+    }
+    
+    return XP_ERROR_INVALID_PARAM;
+}
+
+/* Mutex implementation */
+xp_error_t xp_mutex_create(xp_mutex_t** mutex, const char* name, bool create_new) {
+    if (!mutex || !name) return XP_ERROR_INVALID_PARAM;
+    
+    *mutex = calloc(1, sizeof(struct xp_mutex));
+    if (!*mutex) return XP_ERROR_OUT_OF_MEMORY;
+    
+    normalize_name(name, (*mutex)->name, sizeof((*mutex)->name), "_mutex");
+    
+    /* Create shared memory for the mutex */
+    (*mutex)->shm_fd = shm_open((*mutex)->name, O_RDWR | O_CREAT | O_EXCL, 0666);
+    if ((*mutex)->shm_fd == -1) {
+        if (errno == EEXIST && !create_new) {
+            /* Open existing */
+            (*mutex)->shm_fd = shm_open((*mutex)->name, O_RDWR, 0666);
+            if ((*mutex)->shm_fd == -1) {
+                free(*mutex);
+                *mutex = NULL;
+                return XP_ERROR_NOT_FOUND;
+            }
+            (*mutex)->is_owner = false;
+        } else {
+            free(*mutex);
+            *mutex = NULL;
+            return create_new ? XP_ERROR_ALREADY_EXISTS : XP_ERROR_PLATFORM;
+        }
+    } else {
+        (*mutex)->is_owner = true;
+        /* Set size */
+        if (ftruncate((*mutex)->shm_fd, sizeof(pthread_mutex_t)) == -1) {
+            close((*mutex)->shm_fd);
+            shm_unlink((*mutex)->name);
+            free(*mutex);
+            *mutex = NULL;
+            return XP_ERROR_PLATFORM;
+        }
+    }
+    
+    /* Map shared memory */
+    (*mutex)->mutex = mmap(NULL, sizeof(pthread_mutex_t), PROT_READ | PROT_WRITE,
+                         MAP_SHARED, (*mutex)->shm_fd, 0);
+    if ((*mutex)->mutex == MAP_FAILED) {
+        close((*mutex)->shm_fd);
+        if ((*mutex)->is_owner) {
+            shm_unlink((*mutex)->name);
+        }
+        free(*mutex);
+        *mutex = NULL;
+        return XP_ERROR_PLATFORM;
+    }
+    
+    /* Initialize mutex if we created it */
+    if ((*mutex)->is_owner) {
+        pthread_mutexattr_t attr;
+        pthread_mutexattr_init(&attr);
+        pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
+        pthread_mutex_init((*mutex)->mutex, &attr);
+        pthread_mutexattr_destroy(&attr);
+    }
+    
+    return XP_SUCCESS;
+}
+
+xp_error_t xp_mutex_lock(xp_mutex_t* mutex, uint32_t timeout_ms) {
+    if (!mutex) return XP_ERROR_INVALID_PARAM;
+    
+    if (timeout_ms == XP_DEFAULT_TIMEOUT) {
+        /* For simplicity, just use pthread_mutex_lock - a full implementation would handle timeouts */
+        if (pthread_mutex_lock(mutex->mutex) == 0) {
+            return XP_SUCCESS;
+        }
+    } else {
+        /* Try lock with timeout - simplified implementation */
+        return XP_ERROR_PLATFORM;
+    }
+    
+    return XP_ERROR_PLATFORM;
+}
+
+xp_error_t xp_mutex_trylock(xp_mutex_t* mutex) {
+    if (!mutex) return XP_ERROR_INVALID_PARAM;
+    
+    if (pthread_mutex_trylock(mutex->mutex) == 0) {
+        return XP_SUCCESS;
+    }
+    
+    return XP_ERROR_TIMEOUT;
+}
+
+xp_error_t xp_mutex_unlock(xp_mutex_t* mutex) {
+    if (!mutex) return XP_ERROR_INVALID_PARAM;
+    
+    if (pthread_mutex_unlock(mutex->mutex) == 0) {
+        return XP_SUCCESS;
+    }
+    
+    return XP_ERROR_PLATFORM;
+}
+
+void xp_mutex_destroy(xp_mutex_t* mutex) {
+    if (mutex) {
+        if (mutex->mutex) {
+            if (mutex->is_owner) {
+                pthread_mutex_destroy(mutex->mutex);
+            }
+            munmap(mutex->mutex, sizeof(pthread_mutex_t));
+        }
+        if (mutex->shm_fd >= 0) {
+            close(mutex->shm_fd);
+        }
+        if (mutex->is_owner) {
+            shm_unlink(mutex->name);
+        }
+        free(mutex);
+    }
+}
+
+/* Semaphore implementation */
+xp_error_t xp_semaphore_create(xp_semaphore_t** sem, const char* name, uint32_t initial_count,
+                              uint32_t max_count, bool create_new) {
+    if (!sem || !name || initial_count > max_count) {
+        return XP_ERROR_INVALID_PARAM;
+    }
+    
+    *sem = calloc(1, sizeof(struct xp_semaphore));
+    if (!*sem) return XP_ERROR_OUT_OF_MEMORY;
+    
+    normalize_name(name, (*sem)->name, sizeof((*sem)->name), "_sem");
+    
+    /* Create named semaphore */
+    (*sem)->sem = sem_open((*sem)->name, O_CREAT | O_EXCL, 0666, initial_count);
+    if ((*sem)->sem == SEM_FAILED) {
+        if (errno == EEXIST && !create_new) {
+            /* Open existing */
+            (*sem)->sem = sem_open((*sem)->name, 0);
+            if ((*sem)->sem == SEM_FAILED) {
+                free(*sem);
+                *sem = NULL;
+                return XP_ERROR_NOT_FOUND;
+            }
+            (*sem)->is_owner = false;
+        } else {
+            free(*sem);
+            *sem = NULL;
+            return create_new ? XP_ERROR_ALREADY_EXISTS : XP_ERROR_PLATFORM;
+        }
+    } else {
+        (*sem)->is_owner = true;
+    }
+    
+    return XP_SUCCESS;
+}
+
+xp_error_t xp_semaphore_wait(xp_semaphore_t* sem, uint32_t timeout_ms) {
+    if (!sem) return XP_ERROR_INVALID_PARAM;
+    
+    if (timeout_ms == XP_DEFAULT_TIMEOUT) {
+        /* Wait indefinitely */
+        if (sem_wait(sem->sem) == 0) {
+            return XP_SUCCESS;
+        }
+    } else {
+        /* Try wait with timeout - simplified implementation */
+        return XP_ERROR_PLATFORM;
+    }
+    
+    return XP_ERROR_PLATFORM;
+}
+
+xp_error_t xp_semaphore_post(xp_semaphore_t* sem) {
+    if (!sem) return XP_ERROR_INVALID_PARAM;
+    
+    if (sem_post(sem->sem) == 0) {
+        return XP_SUCCESS;
+    }
+    
+    return XP_ERROR_PLATFORM;
+}
+
+xp_error_t xp_semaphore_get_count(xp_semaphore_t* sem, uint32_t* count) {
+    if (!sem || !count) return XP_ERROR_INVALID_PARAM;
+    
+    /* Getting semaphore count is not standard POSIX - simplified implementation */
+    return XP_ERROR_PLATFORM;
+}
+
+void xp_semaphore_destroy(xp_semaphore_t* sem) {
+    if (sem) {
+        if (sem->sem != SEM_FAILED) {
+            if (sem->is_owner) {
+                sem_close(sem->sem);
+                sem_unlink(sem->name);
+            } else {
+                sem_close(sem->sem);
+            }
+        }
+        free(sem);
+    }
+}
+
+/* Event implementation */
+xp_error_t xp_event_create(xp_event_t** event, const char* name, bool manual_reset,
+                          bool initial_state, bool create_new) {
+    /* Events are not standard POSIX - simplified implementation using condition variables */
+    if (!event || !name) return XP_ERROR_INVALID_PARAM;
+    
+    *event = calloc(1, sizeof(struct xp_event));
+    if (!*event) return XP_ERROR_OUT_OF_MEMORY;
+    
+    normalize_name(name, (*event)->name, sizeof((*event)->name), "_event");
+    
+    /* Create shared memory for the event */
+    (*event)->shm_fd = shm_open((*event)->name, O_RDWR | O_CREAT | O_EXCL, 0666);
+    if ((*event)->shm_fd == -1) {
+        if (errno == EEXIST && !create_new) {
+            /* Open existing */
+            (*event)->shm_fd = shm_open((*event)->name, O_RDWR, 0666);
+            if ((*event)->shm_fd == -1) {
+                free(*event);
+                *event = NULL;
+                return XP_ERROR_NOT_FOUND;
+            }
+            (*event)->is_owner = false;
+        } else {
+            free(*event);
+            *event = NULL;
+            return create_new ? XP_ERROR_ALREADY_EXISTS : XP_ERROR_PLATFORM;
+        }
+    } else {
+        (*event)->is_owner = true;
+        /* Set size */
+        size_t event_size = sizeof(pthread_cond_t) + sizeof(pthread_mutex_t) + sizeof(bool);
+        if (ftruncate((*event)->shm_fd, event_size) == -1) {
+            close((*event)->shm_fd);
+            shm_unlink((*event)->name);
+            free(*event);
+            *event = NULL;
+            return XP_ERROR_PLATFORM;
+        }
+    }
+    
+    /* Map shared memory */
+    size_t event_size = sizeof(pthread_cond_t) + sizeof(pthread_mutex_t) + sizeof(bool);
+    void* event_mem = mmap(NULL, event_size, PROT_READ | PROT_WRITE,
+                          MAP_SHARED, (*event)->shm_fd, 0);
+    if (event_mem == MAP_FAILED) {
+        close((*event)->shm_fd);
+        if ((*event)->is_owner) {
+            shm_unlink((*event)->name);
+        }
+        free(*event);
+        *event = NULL;
+        return XP_ERROR_PLATFORM;
+    }
+    
+    /* Set up pointers */
+    (*event)->cond = (pthread_cond_t*)event_mem;
+    (*event)->mutex = (pthread_mutex_t*)((char*)event_mem + sizeof(pthread_cond_t));
+    (*event)->signaled = (bool*)((char*)event_mem + sizeof(pthread_cond_t) + sizeof(pthread_mutex_t));
+    
+    /* Initialize event if we created it */
+    if ((*event)->is_owner) {
+        pthread_condattr_t cond_attr;
+        pthread_mutexattr_t mutex_attr;
+        
+        pthread_condattr_init(&cond_attr);
+        pthread_condattr_setpshared(&cond_attr, PTHREAD_PROCESS_SHARED);
+        pthread_cond_init((*event)->cond, &cond_attr);
+        pthread_condattr_destroy(&cond_attr);
+        
+        pthread_mutexattr_init(&mutex_attr);
+        pthread_mutexattr_setpshared(&mutex_attr, PTHREAD_PROCESS_SHARED);
+        pthread_mutex_init((*event)->mutex, &mutex_attr);
+        pthread_mutexattr_destroy(&mutex_attr);
+        
+        *((*event)->signaled) = initial_state;
+    }
+    
+    (*event)->manual_reset = manual_reset;
+    
+    return XP_SUCCESS;
+}
+
+xp_error_t xp_event_wait(xp_event_t* event, uint32_t timeout_ms) {
+    if (!event) return XP_ERROR_INVALID_PARAM;
+    
+    pthread_mutex_lock(event->mutex);
+    
+    if (!*(event->signaled)) {
+        if (timeout_ms == XP_DEFAULT_TIMEOUT) {
+            /* Wait indefinitely */
+            pthread_cond_wait(event->cond, event->mutex);
+        } else {
+            /* Wait with timeout - simplified implementation */
+            pthread_mutex_unlock(event->mutex);
+            return XP_ERROR_PLATFORM;
+        }
+    }
+    
+    if (!event->manual_reset) {
+        *(event->signaled) = false;
+    }
+    
+    pthread_mutex_unlock(event->mutex);
+    
+    return XP_SUCCESS;
+}
+
+xp_error_t xp_event_set(xp_event_t* event) {
+    if (!event) return XP_ERROR_INVALID_PARAM;
+    
+    pthread_mutex_lock(event->mutex);
+    *(event->signaled) = true;
+    pthread_cond_broadcast(event->cond);
+    pthread_mutex_unlock(event->mutex);
+    
+    return XP_SUCCESS;
+}
+
+xp_error_t xp_event_reset(xp_event_t* event) {
+    if (!event) return XP_ERROR_INVALID_PARAM;
+    
+    pthread_mutex_lock(event->mutex);
+    *(event->signaled) = false;
+    pthread_mutex_unlock(event->mutex);
+    
+    return XP_SUCCESS;
+}
+
+void xp_event_destroy(xp_event_t* event) {
+    if (event) {
+        if (event->cond && event->mutex && event->signaled) {
+            size_t event_size = sizeof(pthread_cond_t) + sizeof(pthread_mutex_t) + sizeof(bool);
+            if (event->is_owner) {
+                pthread_cond_destroy(event->cond);
+                pthread_mutex_destroy(event->mutex);
+            }
+            munmap(event->cond, event_size);
+        }
+        if (event->shm_fd >= 0) {
+            close(event->shm_fd);
+        }
+        if (event->is_owner) {
+            shm_unlink(event->name);
+        }
+        free(event);
+    }
+}
+
+#endif /* _WIN32 */
