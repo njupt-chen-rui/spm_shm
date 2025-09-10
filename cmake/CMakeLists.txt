@@ -48,18 +48,18 @@ endif()
 
 # Source files
 set(LIB_HEADERS
-    xplatform_shm.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include/xplatform_shm.h
 )
 
 set(LIB_SOURCES
-    xp_shm_common.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/xp_shm_common.c
 )
 
 # Platform-specific sources
 if(WIN32)
-    list(APPEND LIB_SOURCES xp_shm_windows.c)
+    list(APPEND LIB_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/../src/xp_shm_windows.c)
 else()
-    list(APPEND LIB_SOURCES xp_shm_posix.c)
+    list(APPEND LIB_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/../src/xp_shm_posix.c)
 endif()
 
 # Create static library
@@ -88,12 +88,12 @@ endif()
 
 # Include directories
 target_include_directories(xplatform_shm_static PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>
     $<INSTALL_INTERFACE:include>
 )
 
 target_include_directories(xplatform_shm_shared PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>
     $<INSTALL_INTERFACE:include>
 )
 
@@ -103,10 +103,10 @@ if(WIN32)
 endif()
 
 # Build executables
-add_executable(xp_producer xp_producer.c)
+add_executable(xp_producer ${CMAKE_CURRENT_SOURCE_DIR}/../examples/xp_producer.c)
 target_link_libraries(xp_producer xplatform_shm_static)
 
-add_executable(xp_consumer xp_consumer.c)
+add_executable(xp_consumer ${CMAKE_CURRENT_SOURCE_DIR}/../examples/xp_consumer.c)
 target_link_libraries(xp_consumer xplatform_shm_static)
 
 # Optional: Build test programs
@@ -115,8 +115,8 @@ if(BUILD_TESTS)
     enable_testing()
     
     # Add test executable if test file exists
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_build.c")
-        add_executable(xp_test test_build.c)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_build.c")
+        add_executable(xp_test ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_build.c)
         target_link_libraries(xp_test xplatform_shm_static)
         add_test(NAME BasicTest COMMAND xp_test)
     endif()
@@ -131,13 +131,13 @@ endif()
 # Optional: Build examples (disabled until files are created)
 option(BUILD_EXAMPLES "Build example programs" OFF)
 if(BUILD_EXAMPLES)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/example_simple.c")
-        add_executable(example_simple example_simple.c)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../examples/example_simple.c")
+        add_executable(example_simple ${CMAKE_CURRENT_SOURCE_DIR}/../examples/example_simple.c)
         target_link_libraries(example_simple xplatform_shm_static)
     endif()
     
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/example_advanced.c")
-        add_executable(example_advanced example_advanced.c)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../examples/example_advanced.c")
+        add_executable(example_advanced ${CMAKE_CURRENT_SOURCE_DIR}/../examples/example_advanced.c)
         target_link_libraries(example_advanced xplatform_shm_static)
     endif()
 endif()
@@ -150,7 +150,7 @@ install(TARGETS xplatform_shm_static xplatform_shm_shared
         LIBRARY DESTINATION lib
         ARCHIVE DESTINATION lib)
 
-install(FILES ${LIB_HEADERS}
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../include/xplatform_shm.h
         DESTINATION include)
 
 # Package configuration
@@ -168,8 +168,8 @@ install(EXPORT XPlatformSHMTargets
         DESTINATION lib/cmake/XPlatformSHM)
 
 # Create config file (check if template exists)
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/XPlatformSHMConfig.cmake.in")
-    configure_file(cmake/XPlatformSHMConfig.cmake.in
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/XPlatformSHMConfig.cmake.in")
+    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/XPlatformSHMConfig.cmake.in
                    "${CMAKE_CURRENT_BINARY_DIR}/XPlatformSHMConfig.cmake"
                    @ONLY)
 else()
@@ -191,8 +191,8 @@ set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Cross-platform shared memory library")
 set(CPACK_PACKAGE_VENDOR "Kilo Code")
 set(CPACK_PACKAGE_CONTACT "kilocode@example.com")
-set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
-set(CPACK_RESOURCE_FILE_README "${CMAKE_CURRENT_SOURCE_DIR}/README.md")
+set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/../LICENSE")
+set(CPACK_RESOURCE_FILE_README "${CMAKE_CURRENT_SOURCE_DIR}/../docs/README.md")
 
 # Platform-specific packaging
 if(WIN32)

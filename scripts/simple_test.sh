@@ -26,7 +26,7 @@ mkdir -p output
 
 # Compile test program
 echo "Compiling test program..."
-$CC -o output/test_build test_build.c xp_shm_common.c -I. -Wall 2>&1
+$CC -o output/test_build tests/test_build.c src/xp_shm_common.c -Iinclude -Wall 2>&1
 
 if [ $? -eq 0 ]; then
     echo "✓ Compilation successful!"
@@ -47,8 +47,8 @@ echo "Basic library functions are working correctly!"
 echo
 echo "To build the full library with examples:"
 echo "  1. Fix any CMake cache issues: rm -rf build"
-echo "  2. Build with CMake: cmake -B build && cmake --build build"
+echo "  2. Build with CMake: cmake -B build -S cmake && cmake --build build"
 echo "  3. Or use Make: make"
 echo
 echo "For Windows users:"
-echo "  Run build.bat for automatic compiler detection"
+echo "  Run scripts/build.bat for automatic compiler detection"

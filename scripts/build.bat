@@ -74,7 +74,7 @@ if not exist "build" mkdir build
 REM Build based on compiler type
 if "%COMPILER%"=="cl" (
     echo Building with MSVC...
-    cl /I. /Fe:build\test_build.exe test_build.c xp_shm_common.c /link /SUBSYSTEM:CONSOLE
+    cl /Iinclude /Fe:build\test_build.exe tests\test_build.c src\xp_shm_common.c /link /SUBSYSTEM:CONSOLE
     if %ERRORLEVEL% NEQ 0 (
         echo Build failed!
         pause
@@ -82,7 +82,7 @@ if "%COMPILER%"=="cl" (
     )
 ) else (
     echo Building with GCC...
-    %COMPILER% -o build/test_build.exe test_build.c xp_shm_common.c -I. -Wall -Wextra
+    %COMPILER% -o build/test_build.exe tests/test_build.c src/xp_shm_common.c -Iinclude -Wall -Wextra
     if %ERRORLEVEL% NEQ 0 (
         echo Build failed!
         pause
@@ -99,7 +99,7 @@ build\test_build.exe
 echo ========================================
 echo.
 echo To build the full library with examples:
-echo   - Use CMake: cmake -B build && cmake --build build
+echo   - Use CMake: cmake -B build -S cmake && cmake --build build
 echo   - Or use Make: make
 echo.
 pause

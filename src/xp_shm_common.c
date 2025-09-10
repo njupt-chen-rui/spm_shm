@@ -7,7 +7,7 @@
 #include <string.h>
 #include <stdio.h>
 
-#if defined(XP_WIN)
+#if defined(XP_WINDOWS)
     #include <windows.h>
 #else
     #include <unistd.h>
@@ -37,7 +37,7 @@ const char* xp_error_string(xp_error_t error) {
 
 /* Get timestamp in microseconds */
 uint64_t xp_get_timestamp_us(void) {
-#ifdef _WIN32
+#if defined(XP_WINDOWS)
     LARGE_INTEGER freq, counter;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&counter);
@@ -110,7 +110,7 @@ uint32_t xp_crc32(const void* data, size_t size) {
 
 /* Cross-platform sleep */
 void xp_sleep_ms(uint32_t milliseconds) {
-#ifdef _WIN32
+#if defined(XP_WINDOWS)
     Sleep(milliseconds);
 #else
     usleep(milliseconds * 1000);

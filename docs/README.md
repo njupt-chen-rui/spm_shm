@@ -52,7 +52,7 @@ make release
 mkdir build && cd build
 
 # Configure
-cmake ..
+cmake -S cmake ..
 
 # Build
 cmake --build .
@@ -112,14 +112,31 @@ xp_shm_close(shm);
 
 ```
 xplatform_shm/
-├── xplatform_shm.h         # Main header file
-├── xp_shm_windows.c        # Windows implementation
-├── xp_shm_posix.c          # Linux/POSIX implementation
-├── xp_producer.c           # Producer example
-├── xp_consumer.c           # Consumer example
-├── CMakeLists.txt          # CMake build configuration
-├── Makefile                # Make build configuration
-└── README.md               # This file
+├── src/                    # Source code files
+│   ├── xp_shm_common.c    # Common utility functions
+│   ├── xp_shm_posix.c     # POSIX/Linux implementation
+│   └── xp_shm_windows.c   # Windows implementation
+├── include/               # Header files
+│   └── xplatform_shm.h    # Main header file
+├── tests/                 # Test programs
+│   ├── test_xplatform_shm.c  # Main test program
+│   └── test_build.c       # Basic build test
+├── examples/              # Example programs
+│   ├── xp_producer.c      # Producer example
+│   └── xp_consumer.c      # Consumer example
+├── docs/                  # Documentation
+│   ├── README.md          # This file (main documentation)
+│   ├── PROJECT_STATUS.md  # Project status
+│   └── ...                # Other documentation files
+├── cmake/                 # CMake build configuration
+│   ├── CMakeLists.txt     # Main CMake configuration
+│   └── XPlatformSHMConfig.cmake.in  # Package config template
+├── scripts/               # Build scripts
+│   ├── build.bat          # Windows build script
+│   └── simple_test.sh     # Simple test script
+├── Makefile               # Make build configuration
+├── .gitignore             # Git ignore file
+└── LICENSE                # License file
 ```
 
 ## Platform Support Matrix
@@ -150,7 +167,7 @@ xplatform_shm/
 
 ### Compile-time Options
 
-Edit `xplatform_shm.h`:
+Edit `include/xplatform_shm.h`:
 
 ```c
 #define XP_MAX_CONSUMERS    32        // Maximum consumers
@@ -267,6 +284,9 @@ make test
 
 # Run interop test
 make run-test
+
+# Alternative: Run simple test script
+./scripts/simple_test.sh
 ```
 
 ## Contributing

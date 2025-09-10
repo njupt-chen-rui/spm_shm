@@ -6,7 +6,7 @@ UNAME_S := $(shell uname -s 2>/dev/null || echo Windows)
 
 # Compiler and base flags
 CC = gcc
-CFLAGS = -Wall -O2 -std=c11 -I.
+CFLAGS = -Wall -O2 -std=c11 -I./include
 LDFLAGS =
 
 # Platform detection and configuration
@@ -14,14 +14,16 @@ ifeq ($(UNAME_S),Linux)
     PLATFORM = LINUX
     CFLAGS += -DXP_LINUX
     LDFLAGS += -lrt -lpthread
-    LIB_SRC = xp_shm_posix.c
+    LIB_SRC = src/xp_shm_posix.c
+    COMMON_SRC = src/xp_shm_common.c
     EXE_EXT =
 else
     # Windows (MinGW/Cygwin)
     PLATFORM = WINDOWS
     CFLAGS += -DXP_WINDOWS
     LDFLAGS += -lkernel32
-    LIB_SRC = xp_shm_windows.c
+    LIB_SRC = src/xp_shm_windows.c
+    COMMON_SRC = src/xp_shm_common.c
     EXE_EXT = .exe
     
     # Check for Cygwin
@@ -38,8 +40,8 @@ endif
 BUILD_DIR = build
 
 # Source files
-LIB_HEADERS = xplatform_shm.h
-LIB_OBJS = $(BUILD_DIR)/$(basename $(LIB_SRC)).o
+LIB_HEADERS = include/xplatform_shm.h
+LIB_OBJS = $(BUILD_DIR)/$(basename $(LIB_SRC)).o $(BUILD_DIR)/xp_shm_common.o
 
 # Targets
 STATIC_LIB = $(BUILD_DIR)/libxplatform_shm.a
@@ -69,24 +71,27 @@ $(STATIC_LIB): $(LIB_OBJS)
 	ar rcs $@ $^
 	@echo "Built static library: $@"
 
-# Build library object file
+# Build library object files
 $(BUILD_DIR)/%.o: %.c $(LIB_HEADERS)
 	$(CC) $(CFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/xp_shm_common.o: $(COMMON_SRC) $(LIB_HEADERS)
+	$(CC) $(CFLAGS) -c $< -o $@
+
 # Build producer
-$(PRODUCER): xp_producer.c $(STATIC_LIB)
+$(PRODUCER): examples/xp_producer.c $(STATIC_LIB)
 	$(CC) $(CFLAGS) $< $(STATIC_LIB) -o $@ $(LDFLAGS)
 	@echo "Built producer: $@"
 
 # Build consumer
-$(CONSUMER): xp_consumer.c $(STATIC_LIB)
+$(CONSUMER): examples/xp_consumer.c $(STATIC_LIB)
 	$(CC) $(CFLAGS) $< $(STATIC_LIB) -o $@ $(LDFLAGS)
 	@echo "Built consumer: $@"
 
 # Build test program
 test: $(BUILD_DIR) $(BUILD_DIR)/test_xplatform_shm$(EXE_EXT)
 
-$(BUILD_DIR)/test_xplatform_shm$(EXE_EXT): test_xplatform_shm.c $(STATIC_LIB)
+$(BUILD_DIR)/test_xplatform_shm$(EXE_EXT): tests/test_xplatform_shm.c $(STATIC_LIB)
 	$(CC) $(CFLAGS) $< $(STATIC_LIB) -o $@ $(LDFLAGS)
 	@echo "Built test program: $@"
 
@@ -116,7 +121,7 @@ clean:
 # Install (local)
 install: all
 	@echo "Installing to /usr/local..."
-	sudo cp $(LIB_HEADERS) /usr/local/include/
+	sudo cp include/xplatform_shm.h /usr/local/include/
 	sudo cp $(STATIC_LIB) /usr/local/lib/
 	sudo cp $(PRODUCER) /usr/local/bin/
 	sudo cp $(CONSUMER) /usr/local/bin/

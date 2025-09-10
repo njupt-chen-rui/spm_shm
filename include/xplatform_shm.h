@@ -42,8 +42,8 @@ extern "C" {
 #endif
 
 /* Export/Import macros */
-#ifdef XP_WINDOWS
-    #ifdef XP_CYGWIN
+#if defined(XP_WINDOWS)
+    #if defined(XP_CYGWIN) || defined(XP_MINGW)
         #define XP_API __attribute__((visibility("default")))
     #elif defined(XP_SHM_EXPORTS)
         #define XP_API __declspec(dllexport)
