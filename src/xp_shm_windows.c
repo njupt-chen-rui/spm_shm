@@ -50,16 +50,16 @@ struct xp_event {
 
 /* Helper functions */
 static void normalize_name(const char* name, char* buffer, size_t size, const char* suffix) {
-#ifdef __CYGWIN__
+// #ifdef __CYGWIN__
     /* In Cygwin, avoid using Global\ prefix as it may cause permission issues */
     snprintf(buffer, size, "%s%s", name, suffix ? suffix : "");
-#else
-    if (strncmp(name, "Global\\", 7) != 0) {
-        snprintf(buffer, size, "Global\\%s%s", name, suffix ? suffix : "");
-    } else {
-        snprintf(buffer, size, "%s%s", name, suffix ? suffix : "");
-    }
-#endif
+// #else
+    // if (strncmp(name, "Global\\", 7) != 0) {
+        // snprintf(buffer, size, "Global\\%s%s", name, suffix ? suffix : "");
+    // } else {
+        // snprintf(buffer, size, "%s%s", name, suffix ? suffix : "");
+    // }
+//#endif
 }
 
 static SECURITY_ATTRIBUTES* get_security_attributes() {
