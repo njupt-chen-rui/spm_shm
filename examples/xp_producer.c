@@ -9,6 +9,7 @@
 #include <string.h>
 #include <signal.h>
 #include <time.h>
+#include <inttypes.h>
 
 #if defined(XP_WINDOWS) || defined(XP_CYGWIN) || defined(XP_MINGW)
     #include <windows.h>
@@ -133,7 +134,7 @@ int main(int argc, char* argv[]) {
                  platform, message_count + 1, channel_name, time_str);
 
         /* Debug: print initial position information */
-        printf("Initial positions: write_pos=%llu, read_pos=%llu, data_size=%llu\n",
+        printf("Initial positions: write_pos=%" PRIu64 ", read_pos=%" PRIu64 ", data_size=%" PRIu64 "\n",
                header->write_pos, header->read_pos, header->data_size);
 
         /* Send message */

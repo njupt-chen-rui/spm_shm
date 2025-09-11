@@ -3,7 +3,7 @@
  * @file xp_shm_windows.c
  * @brief Complete Windows implementation of cross-platform shared memory
  */
-#if defined(XP_WINDOWS) 
+#if defined(XP_WINDOWS)
 
 #include "xplatform_shm.h"
 #include <windows.h>
@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <inttypes.h>
 
 /* Internal structures */
 struct xp_shm_handle {
@@ -307,7 +308,7 @@ xp_error_t xp_shm_open(xp_shm_handle_t** handle, const char* name, bool is_produ
             h->header->last_read_time = get_timestamp_us_internal();
             
             /* Debug: print consumer initialization */
-            printf("Consumer %d initialized with read position %llu (write_pos=%llu)\n",
+            printf("Consumer %d initialized with read position %" PRIu64 " (write_pos=%" PRIu64 ")\n",
                    h->consumer_id, h->header->read_pos, h->header->write_pos);
         }
         ReleaseMutex(h->mutex);
@@ -357,7 +358,7 @@ xp_error_t xp_shm_write(xp_shm_handle_t* handle, uint32_t type, const void* data
     uint64_t data_size = handle->header->data_size;
     
     /* Debug: print initial position information */
-    printf("Initial positions: write_pos=%llu, read_pos=%llu, data_size=%llu\n",
+    printf("Initial positions: write_pos=%" PRIu64 ", read_pos=%" PRIu64 ", data_size=%" PRIu64 "\n",
            write_pos, read_pos, data_size);
     
     /* Calculate available space */
@@ -380,7 +381,7 @@ xp_error_t xp_shm_write(xp_shm_handle_t* handle, uint32_t type, const void* data
     xp_message_t* msg = (xp_message_t*)(handle->data_area + write_pos);
     
     /* Debug: print message address information */
-    printf("Write Debug: msg address=%p, data_area=%p, write_pos=%llu\n",
+    printf("Write Debug: msg address=%p, data_area=%p, write_pos=%" PRIu64 "\n",
            (void*)msg, (void*)handle->data_area, write_pos);
     
     msg->size = (uint32_t)size;
@@ -411,21 +412,21 @@ xp_error_t xp_shm_write(xp_shm_handle_t* handle, uint32_t type, const void* data
     msg->checksum = 0; /* Reset checksum field before calculation */
     msg->checksum = xp_crc32(msg, offsetof(xp_message_t, checksum));
     /* For debugging: print the checksum value */
-    printf("Writing message: type=%u, size=%zu, checksum=0x%08x, write_pos=%llu\n",
+    printf("Writing message: type=%u, size=%zu, checksum=0x%08x, write_pos=%" PRIu64 "\n",
            type, size, msg->checksum, write_pos);
     
     /* Update write position with alignment */
     uint64_t aligned_size = (total_msg_size + 7) & ~7; /* 8-byte alignment */
-    printf("Total message size: %zu, aligned size: %llu\n", total_msg_size, aligned_size);
+    printf("Total message size: %zu, aligned size: %" PRIu64 "\n", total_msg_size, aligned_size);
     
     /* Debug: print detailed position information before update */
-    printf("Position debug: write_pos=%llu, aligned_size=%llu, data_size=%llu\n",
+    printf("Position debug: write_pos=%" PRIu64 ", aligned_size=%" PRIu64 ", data_size=%" PRIu64 "\n",
            write_pos, aligned_size, data_size);
     
     handle->header->write_pos = (write_pos + aligned_size) % data_size;
     
     /* Debug: print position information */
-    printf("Write position updated from %llu to %llu\n", write_pos, handle->header->write_pos);
+    printf("Write position updated from %" PRIu64 " to %" PRIu64 "\n", write_pos, handle->header->write_pos);
     handle->header->item_count++;
     handle->header->total_writes++;
     handle->header->last_write_time = get_timestamp_us_internal();
@@ -464,11 +465,11 @@ xp_error_t xp_shm_read(xp_shm_handle_t* handle, uint32_t* type, void* buffer, si
     
     if (handle->consumer_id < XP_MAX_CONSUMERS) {
         consumer_read_pos = handle->header->consumer_positions[handle->consumer_id];
-        printf("Debug: Using consumer position[%u]=%llu\n",
+        printf("Debug: Using consumer position[%u]=%" PRIu64 "\n",
                handle->consumer_id, consumer_read_pos);
     } else {
         consumer_read_pos = handle->header->read_pos;
-        printf("Debug: Using global read position=%llu\n", consumer_read_pos);
+        printf("Debug: Using global read position=%" PRIu64 "\n", consumer_read_pos);
     }
     
     /* Check if there's data to read */
@@ -484,7 +485,7 @@ xp_error_t xp_shm_read(xp_shm_handle_t* handle, uint32_t* type, void* buffer, si
     xp_message_t* msg = (xp_message_t*)(handle->data_area + consumer_read_pos);
     
     /* Debug: print message address information */
-    printf("Debug: msg address=%p, data_area=%p, consumer_read_pos=%llu\n",
+    printf("Debug: msg address=%p, data_area=%p, consumer_read_pos=%" PRIu64 "\n",
            (void*)msg, (void*)handle->data_area, consumer_read_pos);
     
     /* Check if message crosses buffer boundary */
@@ -495,7 +496,7 @@ xp_error_t xp_shm_read(xp_shm_handle_t* handle, uint32_t* type, void* buffer, si
     if (consumer_read_pos + sizeof(xp_message_t) > data_size) {
         /* Message header crosses boundary - this should not happen with proper alignment */
         printf("Error: Message header crosses buffer boundary\n");
-        printf("  consumer_read_pos=%llu, header_size=%zu, data_size=%llu\n",
+        printf("  consumer_read_pos=%" PRIu64 ", header_size=%zu, data_size=%" PRIu64 "\n",
                consumer_read_pos, sizeof(xp_message_t), data_size);
         ReleaseMutex(handle->mutex);
         return XP_ERROR_CORRUPTED;
@@ -512,7 +513,7 @@ xp_error_t xp_shm_read(xp_shm_handle_t* handle, uint32_t* type, void* buffer, si
         
         /* For wrapped messages, we need to handle them specially */
         printf("Warning: Message wraps around buffer boundary\n");
-        printf("  consumer_read_pos=%llu, aligned_size=%llu, data_size=%llu\n",
+        printf("  consumer_read_pos=%" PRIu64 ", aligned_size=%" PRIu64 ", data_size=%" PRIu64 "\n",
                consumer_read_pos, aligned_size, data_size);
     }
     
@@ -536,17 +537,17 @@ xp_error_t xp_shm_read(xp_shm_handle_t* handle, uint32_t* type, void* buffer, si
         /* For debugging: print the checksum values */
         printf("Checksum mismatch: calculated=0x%08x, stored=0x%08x, size=%u\n",
                calculated_crc, stored_checksum, msg->size);
-        printf("Message type: %u, timestamp: %llu, sequence: %llu\n",
+        printf("Message type: %u, timestamp: %" PRIu64 ", sequence: %" PRIu64 "\n",
                msg->type, msg->timestamp, msg->sequence);
-        printf("Consumer read pos: %llu, Write pos: %llu\n", consumer_read_pos, write_pos);
+        printf("Consumer read pos: %" PRIu64 ", Write pos: %" PRIu64 "\n", consumer_read_pos, write_pos);
         
         /* Additional debugging: check if message is properly aligned */
         printf("Message alignment check:\n");
         printf("  Message address: %p\n", (void*)msg);
-        printf("  Address mod 8: %llu\n", (uint64_t)msg % 8);
+        printf("  Address mod 8: %" PRIu64 "\n", (uint64_t)msg % 8);
         printf("  Message size: %u\n", msg->size);
         printf("  Total with header: %zu\n", sizeof(xp_message_t) + msg->size);
-        printf("  Aligned size: %llu\n", aligned_size);
+        printf("  Aligned size: %" PRIu64 "\n", aligned_size);
         
         ReleaseMutex(handle->mutex);
         return XP_ERROR_CORRUPTED;
@@ -576,7 +577,7 @@ xp_error_t xp_shm_read(xp_shm_handle_t* handle, uint32_t* type, void* buffer, si
     uint64_t new_read_pos = (consumer_read_pos + aligned_size) % data_size;
     
     /* Debug: print position information */
-    printf("Consumer read position updated from %llu to %llu\n", consumer_read_pos, new_read_pos);
+    printf("Consumer read position updated from %" PRIu64 " to %" PRIu64 "\n", consumer_read_pos, new_read_pos);
     
     /* Update consumer position */
     if (handle->consumer_id < XP_MAX_CONSUMERS) {
@@ -638,11 +639,11 @@ xp_error_t xp_shm_peek(
     
     if (handle->consumer_id < XP_MAX_CONSUMERS) {
         consumer_read_pos = handle->header->consumer_positions[handle->consumer_id];
-        printf("Peek Debug: Using consumer position[%u]=%llu\n",
+        printf("Peek Debug: Using consumer position[%u]=%" PRIu64 "\n",
                handle->consumer_id, consumer_read_pos);
     } else {
         consumer_read_pos = handle->header->read_pos;
-        printf("Peek Debug: Using global read position=%llu\n", consumer_read_pos);
+        printf("Peek Debug: Using global read position=%" PRIu64 "\n", consumer_read_pos);
     }
     
     /* Check if there's data to read */
@@ -676,7 +677,7 @@ xp_error_t xp_shm_peek(
         /* For debugging: print the checksum values */
         printf("Peek checksum mismatch: calculated=0x%08x, stored=0x%08x, size=%u\n",
                calculated_crc, stored_checksum, msg->size);
-        printf("Message type: %u, timestamp: %llu, sequence: %llu\n",
+        printf("Message type: %u, timestamp: %" PRIu64 ", sequence: %" PRIu64 "\n",
                msg->type, msg->timestamp, msg->sequence);
         ReleaseMutex(handle->mutex);
         return XP_ERROR_CORRUPTED;

@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <time.h>
 #include <sys/time.h>
+#include <inttypes.h>
 
 /* Internal structures */
 struct xp_shm_handle {
@@ -241,18 +242,59 @@ xp_error_t xp_shm_open(xp_shm_handle_t** handle, const char* name, bool is_produ
     
     /* Open synchronization objects */
     char mutex_name[XP_MAX_NAME_LEN];
-    normalize_name(name, mutex_name, sizeof(mutex_name), "_mutex");
+    char data_sem_name[XP_MAX_NAME_LEN];
+    char space_sem_name[XP_MAX_NAME_LEN];
     
-    /* For now, we'll use a simpler approach and create a mutex in the shared memory itself.
-       In a full implementation, we would create a separate shared memory region for the mutex. */
+    normalize_name(name, mutex_name, sizeof(mutex_name), "_mutex");
+    normalize_name(name, data_sem_name, sizeof(data_sem_name), "_data");
+    normalize_name(name, space_sem_name, sizeof(space_sem_name), "_space");
+    
+    /* Create/open mutex in shared memory */
+    h->mutex = NULL;
+    pthread_mutexattr_t mutex_attr;
+    pthread_mutexattr_init(&mutex_attr);
+    pthread_mutexattr_setpshared(&mutex_attr, PTHREAD_PROCESS_SHARED);
+    
+    /* Allocate space for mutex in shared memory */
+    size_t mutex_offset = sizeof(xp_shm_header_t) + h->header->data_size;
+    h->mutex = (pthread_mutex_t*)((uint8_t*)h->base_address + mutex_offset);
+    
+    if (h->is_owner) {
+        pthread_mutex_init(h->mutex, &mutex_attr);
+    }
+    pthread_mutexattr_destroy(&mutex_attr);
+    
+    /* Create/open semaphores */
+    h->data_sem = sem_open(data_sem_name, O_CREAT, 0666, 0);
+    if (h->data_sem == SEM_FAILED) {
+        munmap(h->base_address, h->total_size);
+        close(h->fd);
+        free(h);
+        *handle = NULL;
+        return XP_ERROR_PLATFORM;
+    }
+    
+    h->space_sem = sem_open(space_sem_name, O_CREAT, 0666, 1);
+    if (h->space_sem == SEM_FAILED) {
+        sem_close(h->data_sem);
+        munmap(h->base_address, h->total_size);
+        close(h->fd);
+        free(h);
+        *handle = NULL;
+        return XP_ERROR_PLATFORM;
+    }
     
     /* Register as consumer if applicable */
     if (!h->is_producer) {
-        /* For now, we'll skip the mutex locking to simplify the implementation */
+        pthread_mutex_lock(h->mutex);
         if (h->header->active_consumers < h->header->max_consumers) {
-            h->consumer_id = h->header->active_consumers++;
+            h->consumer_id = h->header->active_consumers;
+            /* Initialize consumer position to current read position (oldest message) */
+            h->header->consumer_positions[h->consumer_id] = h->header->read_pos;
+            h->header->active_consumers++;
             h->header->last_read_time = get_timestamp_us_internal();
         }
+        pthread_mutex_unlock(h->mutex);
     }
     
     return XP_SUCCESS;
@@ -278,14 +320,26 @@ void xp_shm_close(xp_shm_handle_t* handle) {
     
     /* Unregister consumer if applicable */
     if (!handle->is_producer && handle->consumer_id < handle->header->max_consumers) {
-        /* Note: Need proper synchronization when registering/unregistering consumers */
+        pthread_mutex_lock(handle->mutex);
         handle->header->active_consumers--;
+        pthread_mutex_unlock(handle->mutex);
     }
     
     /* Clean up resources */
+    if (handle->data_sem) sem_close(handle->data_sem);
+    if (handle->space_sem) sem_close(handle->space_sem);
     if (handle->base_address) munmap(handle->base_address, handle->total_size);
     if (handle->fd >= 0) close(handle->fd);
-    if (handle->is_owner) shm_unlink(handle->name);
+    if (handle->is_owner) {
+        shm_unlink(handle->name);
+        /* Also unlink semaphore names */
+        char data_sem_name[XP_MAX_NAME_LEN];
+        char space_sem_name[XP_MAX_NAME_LEN];
+        normalize_name(handle->name, data_sem_name, sizeof(data_sem_name), "_data");
+        normalize_name(handle->name, space_sem_name, sizeof(space_sem_name), "_space");
+        sem_unlink(data_sem_name);
+        sem_unlink(space_sem_name);
+    }
     
     free(handle);
 }
@@ -306,8 +360,48 @@ xp_error_t xp_shm_write(xp_shm_handle_t* handle, uint32_t type, const void* data
     /* Calculate total message size including header */
     size_t total_msg_size = sizeof(xp_message_t) + size;
     
-    /* For now, we'll use a simple approach without full synchronization */
-    /* In a complete implementation, we would use proper mutexes and semaphores */
+    /* Wait for space with timeout */
+    if (timeout_ms > 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += (timeout_ms % 1000) * 1000000;
+        ts.tv_sec += timeout_ms / 1000 + ts.tv_nsec / 1000000000;
+        ts.tv_nsec %= 1000000000;
+        
+        if (sem_timedwait(handle->space_sem, &ts) == -1) {
+            if (errno == ETIMEDOUT) {
+                return XP_ERROR_TIMEOUT;
+            }
+            return XP_ERROR_PLATFORM;
+        }
+    } else if (timeout_ms == 0) {
+        if (sem_trywait(handle->space_sem) == -1) {
+            return XP_ERROR_TIMEOUT;
+        }
+    } else {
+        sem_wait(handle->space_sem);
+    }
+    
+    /* Wait for mutex with timeout */
+    int mutex_result;
+    if (timeout_ms > 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += (timeout_ms % 1000) * 1000000;
+        ts.tv_sec += timeout_ms / 1000 + ts.tv_nsec / 1000000000;
+        ts.tv_nsec %= 1000000000;
+        
+        mutex_result = pthread_mutex_timedlock(handle->mutex, &ts);
+    } else if (timeout_ms == 0) {
+        mutex_result = pthread_mutex_trylock(handle->mutex);
+    } else {
+        mutex_result = pthread_mutex_lock(handle->mutex);
+    }
+    
+    if (mutex_result != 0) {
+        sem_post(handle->space_sem);
+        return (mutex_result == ETIMEDOUT || mutex_result == EBUSY) ? XP_ERROR_TIMEOUT : XP_ERROR_PLATFORM;
+    }
     
     /* Check if there's enough space */
     uint64_t write_pos = handle->header->write_pos;
@@ -326,6 +420,8 @@ xp_error_t xp_shm_write(xp_shm_handle_t* handle, uint32_t type, const void* data
     available_space -= sizeof(xp_message_t) + 7; /* 7 bytes for alignment */
     
     if (available_space < total_msg_size) {
+        pthread_mutex_unlock(handle->mutex);
+        sem_post(handle->space_sem);
         return XP_ERROR_BUFFER_FULL;
     }
     
@@ -337,8 +433,21 @@ xp_error_t xp_shm_write(xp_shm_handle_t* handle, uint32_t type, const void* data
     msg->sequence = handle->header->sequence++;
     msg->flags = 0;
     
-    /* Copy message data */
-    memcpy(msg->data, data, size);
+    /* Copy message data - handle wrap-around if needed */
+    if (write_pos + sizeof(xp_message_t) + size <= data_size) {
+        /* Simple case: message is contiguous */
+        memcpy(msg->data, data, size);
+    } else {
+        /* Complex case: message wraps around buffer boundary */
+        size_t first_part = data_size - (write_pos + sizeof(xp_message_t));
+        size_t second_part = size - first_part;
+        
+        /* Copy first part */
+        memcpy(msg->data, data, first_part);
+        
+        /* Copy second part to beginning of buffer */
+        memcpy(handle->data_area, (const uint8_t*)data + first_part, second_part);
+    }
     
     /* Calculate checksum - include the entire message except the checksum field */
     msg->checksum = 0; /* Reset checksum field before calculation */
@@ -351,6 +460,16 @@ xp_error_t xp_shm_write(xp_shm_handle_t* handle, uint32_t type, const void* data
     handle->header->total_writes++;
     handle->header->last_write_time = get_timestamp_us_internal();
     
+    /* Signal data available */
+    sem_post(handle->data_sem);
+    
+    pthread_mutex_unlock(handle->mutex);
+    
+    /* Signal space available if buffer was not full */
+    if (handle->header->item_count < handle->header->data_size / 2) {
+        sem_post(handle->space_sem);
+    }
+    
     return XP_SUCCESS;
 }
 
@@ -359,8 +478,48 @@ xp_error_t xp_shm_read(xp_shm_handle_t* handle, uint32_t* type, void* buffer, si
         return XP_ERROR_INVALID_PARAM;
     }
     
-    /* For now, we'll use a simple approach without full synchronization */
-    /* In a complete implementation, we would use proper mutexes and semaphores */
+    /* Wait for data with timeout */
+    if (timeout_ms > 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += (timeout_ms % 1000) * 1000000;
+        ts.tv_sec += timeout_ms / 1000 + ts.tv_nsec / 1000000000;
+        ts.tv_nsec %= 1000000000;
+        
+        if (sem_timedwait(handle->data_sem, &ts) == -1) {
+            if (errno == ETIMEDOUT) {
+                return XP_ERROR_TIMEOUT;
+            }
+            return XP_ERROR_PLATFORM;
+        }
+    } else if (timeout_ms == 0) {
+        if (sem_trywait(handle->data_sem) == -1) {
+            return XP_ERROR_TIMEOUT;
+        }
+    } else {
+        sem_wait(handle->data_sem);
+    }
+    
+    /* Wait for mutex with timeout */
+    int mutex_result;
+    if (timeout_ms > 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += (timeout_ms % 1000) * 1000000;
+        ts.tv_sec += timeout_ms / 1000 + ts.tv_nsec / 1000000000;
+        ts.tv_nsec %= 1000000000;
+        
+        mutex_result = pthread_mutex_timedlock(handle->mutex, &ts);
+    } else if (timeout_ms == 0) {
+        mutex_result = pthread_mutex_trylock(handle->mutex);
+    } else {
+        mutex_result = pthread_mutex_lock(handle->mutex);
+    }
+    
+    if (mutex_result != 0) {
+        sem_post(handle->data_sem);
+        return (mutex_result == ETIMEDOUT || mutex_result == EBUSY) ? XP_ERROR_TIMEOUT : XP_ERROR_PLATFORM;
+    }
     
     /* Get consumer read position */
     uint64_t consumer_read_pos = 0;
@@ -375,14 +534,30 @@ xp_error_t xp_shm_read(xp_shm_handle_t* handle, uint32_t* type, void* buffer, si
     uint64_t data_size = handle->header->data_size;
     
     if (consumer_read_pos == write_pos) {
+        pthread_mutex_unlock(handle->mutex);
+        sem_post(handle->data_sem);
         return XP_ERROR_NO_DATA;
     }
     
     /* Read message header */
     xp_message_t* msg = (xp_message_t*)(handle->data_area + consumer_read_pos);
     
+    /* Check if message crosses buffer boundary */
+    size_t total_msg_size = sizeof(xp_message_t) + msg->size;
+    uint64_t aligned_size = (total_msg_size + 7) & ~7; /* 8-byte alignment */
+    
+    /* Check if message header is within bounds */
+    if (consumer_read_pos + sizeof(xp_message_t) > data_size) {
+        /* Message header crosses boundary - this should not happen with proper alignment */
+        pthread_mutex_unlock(handle->mutex);
+        sem_post(handle->data_sem);
+        return XP_ERROR_CORRUPTED;
+    }
+    
     /* Validate message */
     if (msg->size > *size || msg->size == 0) {
+        pthread_mutex_unlock(handle->mutex);
+        sem_post(handle->data_sem);
         return XP_ERROR_INVALID_PARAM;
     }
     
@@ -398,21 +573,34 @@ xp_error_t xp_shm_read(xp_shm_handle_t* handle, uint32_t* type, void* buffer, si
     
     if (calculated_crc != stored_checksum) {
         /* For debugging: print the checksum values */
-        printf("POSIX Peek checksum mismatch: calculated=0x%08x, stored=0x%08x, size=%u\n",
+        printf("POSIX checksum mismatch: calculated=0x%08x, stored=0x%08x, size=%u\n",
                calculated_crc, stored_checksum, msg->size);
-        printf("Message type: %u, timestamp: %llu, sequence: %llu\n",
+        printf("Message type: %u, timestamp: %" PRIu64 ", sequence: %" PRIu64 "\n",
                msg->type, msg->timestamp, msg->sequence);
+        pthread_mutex_unlock(handle->mutex);
+        sem_post(handle->data_sem);
         return XP_ERROR_CORRUPTED;
     }
     
-    /* Copy message data and type */
-    memcpy(buffer, msg->data, msg->size);
+    /* Copy message data and type - handle wrap-around if needed */
+    if (consumer_read_pos + sizeof(xp_message_t) + msg->size <= data_size) {
+        /* Simple case: message is contiguous */
+        memcpy(buffer, msg->data, msg->size);
+    } else {
+        /* Complex case: message wraps around buffer boundary */
+        size_t first_part = data_size - (consumer_read_pos + sizeof(xp_message_t));
+        size_t second_part = msg->size - first_part;
+        
+        /* Copy first part */
+        memcpy(buffer, msg->data, first_part);
+        
+        /* Copy second part from beginning of buffer */
+        memcpy((uint8_t*)buffer + first_part, handle->data_area, second_part);
+    }
     *type = msg->type;
     *size = msg->size;
     
     /* Update read position with alignment */
-    size_t total_msg_size = sizeof(xp_message_t) + msg->size;
-    uint64_t aligned_size = (total_msg_size + 7) & ~7; /* 8-byte alignment */
     uint64_t new_read_pos = (consumer_read_pos + aligned_size) % data_size;
     
     /* Update consumer position */
@@ -433,6 +621,18 @@ xp_error_t xp_shm_read(xp_shm_handle_t* handle, uint32_t* type, void* buffer, si
     handle->header->total_reads++;
     handle->header->last_read_time = get_timestamp_us_internal();
     
+    /* Signal space available if buffer was full */
+    if (handle->header->item_count == 0) {
+        sem_post(handle->space_sem);
+    }
+    
+    pthread_mutex_unlock(handle->mutex);
+    
+    /* Signal data available if there's more data */
+    if (handle->header->item_count > 0) {
+        sem_post(handle->data_sem);
+    }
+    
     return XP_SUCCESS;
 }
 
@@ -441,7 +641,11 @@ xp_error_t xp_shm_peek(xp_shm_handle_t* handle, uint32_t* type, void* buffer, si
         return XP_ERROR_INVALID_PARAM;
     }
     
-    /* Note: This implementation needs proper synchronization with mutexes and semaphores */
+    /* Wait for mutex with short timeout */
+    int mutex_result = pthread_mutex_trylock(handle->mutex);
+    if (mutex_result != 0) {
+        return (mutex_result == EBUSY) ? XP_ERROR_TIMEOUT : XP_ERROR_PLATFORM;
+    }
     
     /* Get consumer read position */
     uint64_t consumer_read_pos = 0;
@@ -455,14 +659,27 @@ xp_error_t xp_shm_peek(xp_shm_handle_t* handle, uint32_t* type, void* buffer, si
     uint64_t write_pos = handle->header->write_pos;
     
     if (consumer_read_pos == write_pos) {
+        pthread_mutex_unlock(handle->mutex);
         return XP_ERROR_NO_DATA;
     }
     
     /* Read message header */
     xp_message_t* msg = (xp_message_t*)(handle->data_area + consumer_read_pos);
     
+    /* Check if message crosses buffer boundary */
+    size_t total_msg_size = sizeof(xp_message_t) + msg->size;
+    uint64_t data_size = handle->header->data_size;
+    
+    /* Check if message header is within bounds */
+    if (consumer_read_pos + sizeof(xp_message_t) > data_size) {
+        /* Message header crosses boundary - this should not happen with proper alignment */
+        pthread_mutex_unlock(handle->mutex);
+        return XP_ERROR_CORRUPTED;
+    }
+    
     /* Validate message */
     if (msg->size > *size || msg->size == 0) {
+        pthread_mutex_unlock(handle->mutex);
         return XP_ERROR_INVALID_PARAM;
     }
     
@@ -478,17 +695,103 @@ xp_error_t xp_shm_peek(xp_shm_handle_t* handle, uint32_t* type, void* buffer, si
     
     if (calculated_crc != stored_checksum) {
         /* For debugging: print the checksum values */
-        printf("POSIX Checksum mismatch: calculated=0x%08x, stored=0x%08x, size=%u\n",
+        printf("POSIX Peek checksum mismatch: calculated=0x%08x, stored=0x%08x, size=%u\n",
                calculated_crc, stored_checksum, msg->size);
-        printf("Message type: %u, timestamp: %llu, sequence: %llu\n",
+        printf("Message type: %u, timestamp: %" PRIu64 ", sequence: %" PRIu64 "\n",
                msg->type, msg->timestamp, msg->sequence);
+        pthread_mutex_unlock(handle->mutex);
         return XP_ERROR_CORRUPTED;
     }
     
-    /* Copy message data and type (without updating read position) */
-    memcpy(buffer, msg->data, msg->size);
+    /* Copy message data and type (without updating read position) - handle wrap-around if needed */
+    if (consumer_read_pos + sizeof(xp_message_t) + msg->size <= data_size) {
+        /* Simple case: message is contiguous */
+        memcpy(buffer, msg->data, msg->size);
+    } else {
+        /* Complex case: message wraps around buffer boundary */
+        size_t first_part = data_size - (consumer_read_pos + sizeof(xp_message_t));
+        size_t second_part = msg->size - first_part;
+        
+        /* Copy first part */
+        memcpy(buffer, msg->data, first_part);
+        
+        /* Copy second part from beginning of buffer */
+        memcpy((uint8_t*)buffer + first_part, handle->data_area, second_part);
+    }
     *type = msg->type;
     *size = msg->size;
+    
+    pthread_mutex_unlock(handle->mutex);
+    
+    return XP_SUCCESS;
+}
+
+xp_error_t xp_shm_try_write(xp_shm_handle_t* handle, uint32_t type, const void* data, size_t size) {
+    return xp_shm_write(handle, type, data, size, 0); /* Zero timeout */
+}
+
+xp_error_t xp_shm_try_read(xp_shm_handle_t* handle, uint32_t* type, void* buffer, size_t* size) {
+    return xp_shm_read(handle, type, buffer, size, 0); /* Zero timeout */
+}
+
+void* xp_shm_get_ptr(xp_shm_handle_t* handle, size_t* size) {
+    if (!handle || !size) return NULL;
+    *size = handle->header->data_size;
+    return handle->data_area;
+}
+
+xp_error_t xp_shm_expand(xp_shm_handle_t* handle, size_t new_size) {
+    if (!handle || new_size <= handle->header->data_size) {
+        return XP_ERROR_INVALID_PARAM;
+    }
+    
+    /* Lock mutex to prevent concurrent access */
+    pthread_mutex_lock(handle->mutex);
+    
+    /* Calculate new total size */
+    size_t new_total_size = new_size + sizeof(xp_shm_header_t);
+    
+    /* Unmap current memory */
+    munmap(handle->base_address, handle->total_size);
+    
+    /* Resize shared memory */
+    if (ftruncate(handle->fd, new_total_size) == -1) {
+        /* Remap with original size if resize fails */
+        handle->base_address = mmap(NULL, handle->total_size, PROT_READ | PROT_WRITE,
+                                  MAP_SHARED, handle->fd, 0);
+        pthread_mutex_unlock(handle->mutex);
+        return XP_ERROR_PLATFORM;
+    }
+    
+    /* Map new memory */
+    handle->base_address = mmap(NULL, new_total_size, PROT_READ | PROT_WRITE,
+                              MAP_SHARED, handle->fd, 0);
+    
+    if (handle->base_address == MAP_FAILED) {
+        /* Try to remap with original size if new mapping fails */
+        handle->base_address = mmap(NULL, handle->total_size, PROT_READ | PROT_WRITE,
+                                  MAP_SHARED, handle->fd, 0);
+        pthread_mutex_unlock(handle->mutex);
+        return XP_ERROR_PLATFORM;
+    }
+    
+    /* Update pointers and sizes */
+    handle->total_size = new_total_size;
+    handle->header = (xp_shm_header_t*)handle->base_address;
+    handle->data_area = (uint8_t*)handle->base_address + sizeof(xp_shm_header_t);
+    handle->header->data_size = new_size;
+    
+    /* Reinitialize mutex in new memory location */
+    size_t mutex_offset = sizeof(xp_shm_header_t) + new_size;
+    handle->mutex = (pthread_mutex_t*)((uint8_t*)handle->base_address + mutex_offset);
+    
+    pthread_mutexattr_t mutex_attr;
+    pthread_mutexattr_init(&mutex_attr);
+    pthread_mutexattr_setpshared(&mutex_attr, PTHREAD_PROCESS_SHARED);
+    pthread_mutex_init(handle->mutex, &mutex_attr);
+    pthread_mutexattr_destroy(&mutex_attr);
+    
+    pthread_mutex_unlock(handle->mutex);
     
     return XP_SUCCESS;
 }
@@ -607,13 +910,27 @@ xp_error_t xp_mutex_lock(xp_mutex_t* mutex, uint32_t timeout_ms) {
     if (!mutex) return XP_ERROR_INVALID_PARAM;
     
     if (timeout_ms == XP_DEFAULT_TIMEOUT) {
-        /* For simplicity, just use pthread_mutex_lock - a full implementation would handle timeouts */
         if (pthread_mutex_lock(mutex->mutex) == 0) {
             return XP_SUCCESS;
         }
+    } else if (timeout_ms == 0) {
+        if (pthread_mutex_trylock(mutex->mutex) == 0) {
+            return XP_SUCCESS;
+        }
+        return XP_ERROR_TIMEOUT;
     } else {
-        /* Try lock with timeout - simplified implementation */
-        return XP_ERROR_PLATFORM;
+        /* Try lock with timeout */
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += (timeout_ms % 1000) * 1000000;
+        ts.tv_sec += timeout_ms / 1000 + ts.tv_nsec / 1000000000;
+        ts.tv_nsec %= 1000000000;
+        
+        int result = pthread_mutex_timedlock(mutex->mutex, &ts);
+        if (result == 0) {
+            return XP_SUCCESS;
+        }
+        return (result == ETIMEDOUT) ? XP_ERROR_TIMEOUT : XP_ERROR_PLATFORM;
     }
     
     return XP_ERROR_PLATFORM;
@@ -701,9 +1018,24 @@ xp_error_t xp_semaphore_wait(xp_semaphore_t* sem, uint32_t timeout_ms) {
         if (sem_wait(sem->sem) == 0) {
             return XP_SUCCESS;
         }
+    } else if (timeout_ms == 0) {
+        /* Try wait */
+        if (sem_trywait(sem->sem) == 0) {
+            return XP_SUCCESS;
+        }
+        return XP_ERROR_TIMEOUT;
     } else {
-        /* Try wait with timeout - simplified implementation */
-        return XP_ERROR_PLATFORM;
+        /* Wait with timeout */
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += (timeout_ms % 1000) * 1000000;
+        ts.tv_sec += timeout_ms / 1000 + ts.tv_nsec / 1000000000;
+        ts.tv_nsec %= 1000000000;
+        
+        if (sem_timedwait(sem->sem, &ts) == 0) {
+            return XP_SUCCESS;
+        }
+        return (errno == ETIMEDOUT) ? XP_ERROR_TIMEOUT : XP_ERROR_PLATFORM;
     }
     
     return XP_ERROR_PLATFORM;
@@ -832,10 +1164,23 @@ xp_error_t xp_event_wait(xp_event_t* event, uint32_t timeout_ms) {
         if (timeout_ms == XP_DEFAULT_TIMEOUT) {
             /* Wait indefinitely */
             pthread_cond_wait(event->cond, event->mutex);
-        } else {
-            /* Wait with timeout - simplified implementation */
+        } else if (timeout_ms == 0) {
+            /* Try wait */
             pthread_mutex_unlock(event->mutex);
-            return XP_ERROR_PLATFORM;
+            return XP_ERROR_TIMEOUT;
+        } else {
+            /* Wait with timeout */
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += (timeout_ms % 1000) * 1000000;
+            ts.tv_sec += timeout_ms / 1000 + ts.tv_nsec / 1000000000;
+            ts.tv_nsec %= 1000000000;
+            
+            int result = pthread_cond_timedwait(event->cond, event->mutex, &ts);
+            if (result != 0) {
+                pthread_mutex_unlock(event->mutex);
+                return (result == ETIMEDOUT) ? XP_ERROR_TIMEOUT : XP_ERROR_PLATFORM;
+            }
         }
     }
     
@@ -889,4 +1234,4 @@ void xp_event_destroy(xp_event_t* event) {
     }
 }
 
-#endif /* _WIN32 */
+#endif /* XP_LINUX */
