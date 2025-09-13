@@ -1,4 +1,3 @@
-
 /**
  * @file xp_shm_windows.c
  * @brief Complete Windows implementation of cross-platform shared memory
@@ -51,16 +50,20 @@ struct xp_event {
 
 /* Helper functions */
 static void normalize_name(const char* name, char* buffer, size_t size, const char* suffix) {
-// #ifdef __CYGWIN__
-    /* In Cygwin, avoid using Global\ prefix as it may cause permission issues */
-    snprintf(buffer, size, "%s%s", name, suffix ? suffix : "");
-// #else
-    // if (strncmp(name, "Global\\", 7) != 0) {
-        // snprintf(buffer, size, "Global\\%s%s", name, suffix ? suffix : "");
-    // } else {
-        // snprintf(buffer, size, "%s%s", name, suffix ? suffix : "");
-    // }
-//#endif
+    /* Windows shared memory names should not start with '/' */
+    if (name[0] == '/') {
+        /* Skip the leading '/' */
+        const char* src = name + 1;
+        size_t remaining_size = size - 1;
+        
+        if (remaining_size > 0) {
+            snprintf(buffer, remaining_size, "%s%s", src, suffix ? suffix : "");
+        } else {
+            buffer[0] = '\0';
+        }
+    } else {
+        snprintf(buffer, size, "%s%s", name, suffix ? suffix : "");
+    }
 }
 
 static SECURITY_ATTRIBUTES* get_security_attributes() {
@@ -304,14 +307,21 @@ xp_error_t xp_shm_open(xp_shm_handle_t** handle, const char* name, bool is_produ
             h->consumer_id = h->header->active_consumers;
             /* Initialize consumer position to current read position (oldest message) */
             h->header->consumer_positions[h->consumer_id] = h->header->read_pos;
+            h->header->consumer_ids[h->consumer_id] = h->consumer_id; /* Initialize consumer ID */
             h->header->active_consumers++;
             h->header->last_read_time = get_timestamp_us_internal();
             
             /* Debug: print consumer initialization */
             printf("Consumer %d initialized with read position %" PRIu64 " (write_pos=%" PRIu64 ")\n",
                    h->consumer_id, h->header->read_pos, h->header->write_pos);
+        } else {
+            /* Set consumer_id to max value to indicate invalid consumer */
+            h->consumer_id = XP_MAX_CONSUMERS;
         }
         ReleaseMutex(h->mutex);
+    } else {
+        /* Set consumer_id to max value to indicate producer */
+        h->consumer_id = XP_MAX_CONSUMERS;
     }
     
     return XP_SUCCESS;
@@ -390,10 +400,26 @@ xp_error_t xp_shm_write(xp_shm_handle_t* handle, uint32_t type, const void* data
     msg->sequence = handle->header->sequence++;
     msg->flags = 0;
     
+    /* Debug: Print the first few bytes of the input data */
+    printf("First 16 bytes of input data: ");
+    for (int i = 0; i < 16 && i < size; i++) {
+        printf("%02x ", ((uint8_t*)data)[i]);
+    }
+    printf("\n");
+    
     /* Copy message data - handle wrap-around if needed */
     if (write_pos + sizeof(xp_message_t) + size <= data_size) {
         /* Simple case: message is contiguous */
+        printf("Simple case: message is contiguous in write\n");
+        printf("  Copying from %p to %p, size=%zu\n", data, (void*)msg->data, size);
         memcpy(msg->data, data, size);
+        
+        /* Debug: Print the first few bytes of the message data after copying */
+        printf("First 16 bytes of message data after copying: ");
+        for (int i = 0; i < 16 && i < size; i++) {
+            printf("%02x ", msg->data[i]);
+        }
+        printf("\n");
     } else {
         /* Complex case: message wraps around buffer boundary */
         size_t first_part = data_size - (write_pos + sizeof(xp_message_t));
@@ -410,7 +436,10 @@ xp_error_t xp_shm_write(xp_shm_handle_t* handle, uint32_t type, const void* data
     
     /* Calculate checksum - include the entire message except the checksum field */
     msg->checksum = 0; /* Reset checksum field before calculation */
-    msg->checksum = xp_crc32(msg, offsetof(xp_message_t, checksum));
+    
+    /* Calculate checksum for the entire message (header + data) except checksum field */
+    msg->checksum = xp_crc32(msg, sizeof(xp_message_t) + size - sizeof(uint32_t));
+    
     /* For debugging: print the checksum value */
     printf("Writing message: type=%u, size=%zu, checksum=0x%08x, write_pos=%" PRIu64 "\n",
            type, size, msg->checksum, write_pos);
@@ -463,7 +492,9 @@ xp_error_t xp_shm_read(xp_shm_handle_t* handle, uint32_t* type, void* buffer, si
     printf("Debug: consumer_id=%u, active_consumers=%u\n",
            handle->consumer_id, handle->header->active_consumers);
     
-    if (handle->consumer_id < XP_MAX_CONSUMERS) {
+    /* Validate consumer_id before accessing array */
+    if (handle->consumer_id < XP_MAX_CONSUMERS &&
+        handle->consumer_id < handle->header->active_consumers) {
         consumer_read_pos = handle->header->consumer_positions[handle->consumer_id];
         printf("Debug: Using consumer position[%u]=%" PRIu64 "\n",
                handle->consumer_id, consumer_read_pos);
@@ -488,10 +519,6 @@ xp_error_t xp_shm_read(xp_shm_handle_t* handle, uint32_t* type, void* buffer, si
     printf("Debug: msg address=%p, data_area=%p, consumer_read_pos=%" PRIu64 "\n",
            (void*)msg, (void*)handle->data_area, consumer_read_pos);
     
-    /* Check if message crosses buffer boundary */
-    size_t total_msg_size = sizeof(xp_message_t) + msg->size;
-    uint64_t aligned_size = (total_msg_size + 7) & ~7; /* 8-byte alignment */
-    
     /* Check if message header is within bounds */
     if (consumer_read_pos + sizeof(xp_message_t) > data_size) {
         /* Message header crosses boundary - this should not happen with proper alignment */
@@ -501,6 +528,17 @@ xp_error_t xp_shm_read(xp_shm_handle_t* handle, uint32_t* type, void* buffer, si
         ReleaseMutex(handle->mutex);
         return XP_ERROR_CORRUPTED;
     }
+    
+    /* Check if message size is valid before accessing msg->size */
+    if (msg->size > data_size - sizeof(xp_message_t) || msg->size == 0) {
+        printf("Error: Invalid message size: %u\n", msg->size);
+        ReleaseMutex(handle->mutex);
+        return XP_ERROR_CORRUPTED;
+    }
+    
+    /* Check if message crosses buffer boundary */
+    size_t total_msg_size = sizeof(xp_message_t) + msg->size;
+    uint64_t aligned_size = (total_msg_size + 7) & ~7; /* 8-byte alignment */
     
     /* Check if message data is within bounds or wraps around correctly */
     if (consumer_read_pos + aligned_size > data_size) {
@@ -528,15 +566,35 @@ xp_error_t xp_shm_read(xp_shm_handle_t* handle, uint32_t* type, void* buffer, si
     
     /* Temporarily set checksum to 0 for calculation */
     msg->checksum = 0;
-    uint32_t calculated_crc = xp_crc32(msg, offsetof(xp_message_t, checksum));
+    
+    /* Calculate checksum safely - handle wrapped messages */
+    uint32_t calculated_checksum;
+    if (consumer_read_pos + sizeof(xp_message_t) + msg->size <= data_size) {
+        /* Simple case: message is contiguous */
+        calculated_checksum = xp_crc32(msg, sizeof(xp_message_t) + msg->size - sizeof(uint32_t));
+    } else {
+        /* Complex case: message wraps around buffer boundary */
+        size_t first_part = data_size - (consumer_read_pos + sizeof(xp_message_t));
+        size_t second_part = msg->size - first_part;
+        
+        /* Calculate checksum for first part (header + first part of data) */
+        calculated_checksum = xp_crc32(msg, sizeof(xp_message_t) + first_part - sizeof(uint32_t));
+        
+        /* Calculate checksum for second part and combine */
+        if (second_part > 0) {
+            uint32_t second_checksum = xp_crc32(handle->data_area, second_part);
+            /* Combine checksums - this is a simple approach, may need refinement */
+            calculated_checksum ^= second_checksum;
+        }
+    }
     
     /* Restore the original checksum */
     msg->checksum = stored_checksum;
     
-    if (calculated_crc != stored_checksum) {
+    if (calculated_checksum != stored_checksum) {
         /* For debugging: print the checksum values */
         printf("Checksum mismatch: calculated=0x%08x, stored=0x%08x, size=%u\n",
-               calculated_crc, stored_checksum, msg->size);
+               calculated_checksum, stored_checksum, msg->size);
         printf("Message type: %u, timestamp: %" PRIu64 ", sequence: %" PRIu64 "\n",
                msg->type, msg->timestamp, msg->sequence);
         printf("Consumer read pos: %" PRIu64 ", Write pos: %" PRIu64 "\n", consumer_read_pos, write_pos);
@@ -553,9 +611,25 @@ xp_error_t xp_shm_read(xp_shm_handle_t* handle, uint32_t* type, void* buffer, si
         return XP_ERROR_CORRUPTED;
     }
     
+    /* Debug: Print message header information */
+    printf("Message header info:\n");
+    printf("  size=%u, type=%u, timestamp=%" PRIu64 ", sequence=%" PRIu64 "\n",
+           msg->size, msg->type, msg->timestamp, msg->sequence);
+    printf("  checksum=0x%08x, flags=0x%08x\n", msg->checksum, msg->flags);
+    printf("  msg->data address: %p\n", (void*)msg->data);
+    
+    /* Debug: Print the first few bytes of the message data */
+    printf("First 16 bytes of message data: ");
+    for (int i = 0; i < 16 && i < msg->size; i++) {
+        printf("%02x ", msg->data[i]);
+    }
+    printf("\n");
+    
     /* Copy message data and type - handle wrap-around if needed */
     if (consumer_read_pos + sizeof(xp_message_t) + msg->size <= data_size) {
         /* Simple case: message is contiguous */
+        printf("Simple case: message is contiguous\n");
+        printf("  Copying from %p to %p, size=%u\n", (void*)msg->data, buffer, msg->size);
         memcpy(buffer, msg->data, msg->size);
     } else {
         /* Complex case: message wraps around buffer boundary */
@@ -637,7 +711,9 @@ xp_error_t xp_shm_peek(
     printf("Peek Debug: consumer_id=%u, active_consumers=%u\n",
            handle->consumer_id, handle->header->active_consumers);
     
-    if (handle->consumer_id < XP_MAX_CONSUMERS) {
+    /* Validate consumer_id before accessing array */
+    if (handle->consumer_id < XP_MAX_CONSUMERS &&
+        handle->consumer_id < handle->header->active_consumers) {
         consumer_read_pos = handle->header->consumer_positions[handle->consumer_id];
         printf("Peek Debug: Using consumer position[%u]=%" PRIu64 "\n",
                handle->consumer_id, consumer_read_pos);
@@ -657,6 +733,21 @@ xp_error_t xp_shm_peek(
     /* Read message header */
     xp_message_t* msg = (xp_message_t*)(handle->data_area + consumer_read_pos);
     
+    /* Check if message header is within bounds */
+    uint64_t data_size = handle->header->data_size;
+    if (consumer_read_pos + sizeof(xp_message_t) > data_size) {
+        printf("Error: Peek message header crosses buffer boundary\n");
+        ReleaseMutex(handle->mutex);
+        return XP_ERROR_CORRUPTED;
+    }
+    
+    /* Check if message size is valid before accessing msg->size */
+    if (msg->size > data_size - sizeof(xp_message_t) || msg->size == 0) {
+        printf("Error: Peek invalid message size: %u\n", msg->size);
+        ReleaseMutex(handle->mutex);
+        return XP_ERROR_CORRUPTED;
+    }
+    
     /* Validate message */
     if (msg->size > *size || msg->size == 0) {
         ReleaseMutex(handle->mutex);
@@ -668,15 +759,35 @@ xp_error_t xp_shm_peek(
     
     /* Temporarily set checksum to 0 for calculation */
     msg->checksum = 0;
-    uint32_t calculated_crc = xp_crc32(msg, offsetof(xp_message_t, checksum));
+    
+    /* Calculate checksum safely - handle wrapped messages */
+    uint32_t calculated_checksum;
+    if (consumer_read_pos + sizeof(xp_message_t) + msg->size <= data_size) {
+        /* Simple case: message is contiguous */
+        calculated_checksum = xp_crc32(msg, sizeof(xp_message_t) + msg->size - sizeof(uint32_t));
+    } else {
+        /* Complex case: message wraps around buffer boundary */
+        size_t first_part = data_size - (consumer_read_pos + sizeof(xp_message_t));
+        size_t second_part = msg->size - first_part;
+        
+        /* Calculate checksum for first part (header + first part of data) */
+        calculated_checksum = xp_crc32(msg, sizeof(xp_message_t) + first_part - sizeof(uint32_t));
+        
+        /* Calculate checksum for second part and combine */
+        if (second_part > 0) {
+            uint32_t second_checksum = xp_crc32(handle->data_area, second_part);
+            /* Combine checksums - this is a simple approach, may need refinement */
+            calculated_checksum ^= second_checksum;
+        }
+    }
     
     /* Restore the original checksum */
     msg->checksum = stored_checksum;
     
-    if (calculated_crc != stored_checksum) {
+    if (calculated_checksum != stored_checksum) {
         /* For debugging: print the checksum values */
         printf("Peek checksum mismatch: calculated=0x%08x, stored=0x%08x, size=%u\n",
-               calculated_crc, stored_checksum, msg->size);
+               calculated_checksum, stored_checksum, msg->size);
         printf("Message type: %u, timestamp: %" PRIu64 ", sequence: %" PRIu64 "\n",
                msg->type, msg->timestamp, msg->sequence);
         ReleaseMutex(handle->mutex);
@@ -722,7 +833,19 @@ xp_error_t xp_mutex_create(xp_mutex_t** mutex, const char* name, bool create_new
     
     normalize_name(name, (*mutex)->name, sizeof((*mutex)->name), NULL);
     
+    /* Debug: 检查mutex的name是否正确规范化 */
+    printf("Debug: Mutex name normalization - original: '%s', normalized: '%s'\n", name, (*mutex)->name);
+    
     (*mutex)->handle = CreateMutexA(get_security_attributes(), FALSE, (*mutex)->name);
+    if (!(*mutex)->handle) {
+        printf("Error: Failed to create mutex handle for '%s'\n", (*mutex)->name);
+        DWORD error = GetLastError();
+        printf("GetLastError() = %d\n", error);
+        
+        free(*mutex);
+        *mutex = NULL;
+        return XP_ERROR_PLATFORM;
+    }
     if (!(*mutex)->handle) {
         free(*mutex);
         *mutex = NULL;
@@ -786,8 +909,15 @@ xp_error_t xp_semaphore_create(xp_semaphore_t** sem, const char* name, uint32_t 
     
     normalize_name(name, (*sem)->name, sizeof((*sem)->name), NULL);
     
+    /* Debug: 检查semaphore的name是否正确规范化 */
+    printf("Debug: Semaphore name normalization - original: '%s', normalized: '%s'\n", name, (*sem)->name);
+    
     (*sem)->handle = CreateSemaphoreA(get_security_attributes(), initial_count, max_count, (*sem)->name);
     if (!(*sem)->handle) {
+        printf("Error: Failed to create semaphore handle for '%s'\n", (*sem)->name);
+        DWORD error = GetLastError();
+        printf("GetLastError() = %d\n", error);
+        
         free(*sem);
         *sem = NULL;
         return XP_ERROR_PLATFORM;
@@ -848,8 +978,15 @@ xp_error_t xp_event_create(xp_event_t** event, const char* name, bool manual_res
     
     normalize_name(name, (*event)->name, sizeof((*event)->name), NULL);
     
+    /* Debug: 检查event的name是否正确规范化 */
+    printf("Debug: Event name normalization - original: '%s', normalized: '%s'\n", name, (*event)->name);
+    
     (*event)->handle = CreateEventA(get_security_attributes(), manual_reset, initial_state, (*event)->name);
     if (!(*event)->handle) {
+        printf("Error: Failed to create event handle for '%s'\n", (*event)->name);
+        DWORD error = GetLastError();
+        printf("GetLastError() = %d\n", error);
+        
         free(*event);
         *event = NULL;
         return XP_ERROR_PLATFORM;
@@ -935,8 +1072,118 @@ void xp_shm_unlink(const char* name) {
     char normalizedName[XP_MAX_NAME_LEN];
     normalize_name(name, normalizedName, sizeof(normalizedName), NULL);
     
-    /* In Windows implementation, we don't need to do anything here */
-    /* The shared memory will be automatically cleaned up when the last handle is closed */
+    printf("Debug: xp_shm_unlink called with name: %s, normalized: %s\n", name, normalizedName);
+    
+    /* In Windows, we need to open and close the handle to remove it */
+    HANDLE hFileMapping = OpenFileMappingA(
+        FILE_MAP_ALL_ACCESS,
+        FALSE,
+        normalizedName
+    );
+    
+    if (hFileMapping) {
+        printf("Debug: Found existing shared memory handle, closing it\n");
+        /* Close the handle to remove the shared memory */
+        CloseHandle(hFileMapping);
+    } else {
+        DWORD last_error = GetLastError();
+        printf("Debug: OpenFileMappingA failed with error: %d\n", last_error);
+    }
+}
+
+xp_error_t xp_shm_expand(xp_shm_handle_t* handle, size_t new_size) {
+    if (!handle || new_size <= handle->header->data_size) {
+        return XP_ERROR_INVALID_PARAM;
+    }
+    
+    /* Windows doesn't support resizing existing file mappings */
+    /* Instead, we create a new mapping and copy the data */
+    /* Create a temporary name for the new mapping */
+    char temp_name[XP_MAX_NAME_LEN];
+    snprintf(temp_name, sizeof(temp_name), "%s_temp_%llu", handle->name, (unsigned long long)get_timestamp_us_internal());
+    
+    HANDLE new_mapping = CreateFileMappingA(
+        INVALID_HANDLE_VALUE,
+        get_security_attributes(),
+        PAGE_READWRITE,
+        (DWORD)(new_size >> 32),
+        (DWORD)(new_size & 0xFFFFFFFF),
+        temp_name
+    );
+    
+    if (!new_mapping) {
+        return XP_ERROR_PLATFORM;
+    }
+    
+    /* Map new view */
+    void* new_base = MapViewOfFile(new_mapping, FILE_MAP_ALL_ACCESS, 0, 0, new_size);
+    if (!new_base) {
+        CloseHandle(new_mapping);
+        return XP_ERROR_PLATFORM;
+    }
+    
+    /* Copy header and data */
+    xp_shm_header_t* new_header = (xp_shm_header_t*)new_base;
+    memcpy(new_header, handle->header, sizeof(xp_shm_header_t));
+    new_header->total_size = new_size + sizeof(xp_shm_header_t);
+    new_header->data_size = new_size;
+    
+    /* Copy data area - handle ring buffer correctly */
+    uint64_t read_pos = handle->header->read_pos;
+    uint64_t write_pos = handle->header->write_pos;
+    uint64_t old_data_size = handle->header->data_size;
+    uint8_t* new_data_area = (uint8_t*)new_base + sizeof(xp_shm_header_t);
+    
+    if (write_pos > read_pos) {
+        /* Simple case: data is contiguous */
+        size_t copy_size = write_pos - read_pos;
+        memcpy(new_data_area, handle->data_area + read_pos, copy_size);
+        new_header->read_pos = 0;
+        new_header->write_pos = copy_size;
+    } else if (write_pos < read_pos) {
+        /* Complex case: data wraps around */
+        /* Copy first part (from read_pos to end of buffer) */
+        size_t first_part = old_data_size - read_pos;
+        memcpy(new_data_area, handle->data_area + read_pos, first_part);
+        
+        /* Copy second part (from start of buffer to write_pos) */
+        memcpy(new_data_area + first_part, handle->data_area, write_pos);
+        
+        new_header->read_pos = 0;
+        new_header->write_pos = first_part + write_pos;
+    } else {
+        /* Buffer is empty */
+        new_header->read_pos = 0;
+        new_header->write_pos = 0;
+    }
+    
+    /* Unmap old view and close old mapping */
+    UnmapViewOfFile(handle->base_address);
+    CloseHandle(handle->file_mapping);
+    
+    /* Update handle */
+    handle->file_mapping = new_mapping;
+    handle->base_address = new_base;
+    handle->header = new_header;
+    handle->data_area = new_data_area;
+    handle->total_size = new_size + sizeof(xp_shm_header_t);
+    
+    return XP_SUCCESS;
+}
+
+xp_error_t xp_mutex_trylock(xp_mutex_t* mutex) {
+    if (!mutex) return XP_ERROR_INVALID_PARAM;
+    
+    /* Try to acquire the mutex without waiting */
+    DWORD result = WaitForSingleObject(mutex->handle, 0);
+    switch (result) {
+        case WAIT_OBJECT_0:
+            return XP_SUCCESS;
+        case WAIT_TIMEOUT:
+            return XP_ERROR_TIMEOUT;
+        default:
+            return XP_ERROR_PLATFORM;
+    }
 }
 
 #endif /* _WIN32 */

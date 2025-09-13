@@ -245,9 +245,9 @@ xp_error_t xp_shm_open(xp_shm_handle_t** handle, const char* name, bool is_produ
     char data_sem_name[XP_MAX_NAME_LEN];
     char space_sem_name[XP_MAX_NAME_LEN];
     
-    normalize_name(name, mutex_name, sizeof(mutex_name), "_mutex");
-    normalize_name(name, data_sem_name, sizeof(data_sem_name), "_data");
-    normalize_name(name, space_sem_name, sizeof(space_sem_name), "_space");
+    normalize_name(name, mutex_name, sizeof(mutex_name), NULL);
+    normalize_name(name, data_sem_name, sizeof(data_sem_name), NULL);
+    normalize_name(name, space_sem_name, sizeof(space_sem_name), NULL);
     
     /* Create/open mutex in shared memory */
     h->mutex = NULL;
@@ -850,21 +850,31 @@ xp_error_t xp_mutex_create(xp_mutex_t** mutex, const char* name, bool create_new
     *mutex = calloc(1, sizeof(struct xp_mutex));
     if (!*mutex) return XP_ERROR_OUT_OF_MEMORY;
     
-    normalize_name(name, (*mutex)->name, sizeof((*mutex)->name), "_mutex");
+    normalize_name(name, (*mutex)->name, sizeof((*mutex)->name), NULL);
+    
+    /* Debug: 检查mutex的name是否正确规范化 */
+    printf("Debug: POSIX Mutex name normalization - original: '%s', normalized: '%s'\n", name, (*mutex)->name);
     
     /* Create shared memory for the mutex */
     (*mutex)->shm_fd = shm_open((*mutex)->name, O_RDWR | O_CREAT | O_EXCL, 0666);
     if ((*mutex)->shm_fd == -1) {
+        printf("Error: Failed to create shared memory for mutex '%s': %s\n",
+               (*mutex)->name, strerror(errno));
         if (errno == EEXIST && !create_new) {
             /* Open existing */
             (*mutex)->shm_fd = shm_open((*mutex)->name, O_RDWR, 0666);
             if ((*mutex)->shm_fd == -1) {
+                printf("Error: Failed to open existing shared memory for mutex '%s': %s\n",
+                       (*mutex)->name, strerror(errno));
                 free(*mutex);
                 *mutex = NULL;
                 return XP_ERROR_NOT_FOUND;
             }
             (*mutex)->is_owner = false;
+            printf("Debug: Successfully opened existing mutex shared memory '%s'\n", (*mutex)->name);
         } else {
+            printf("Error: Failed to create new mutex shared memory '%s' (create_new=%s)\n",
+                   (*mutex)->name, create_new ? "true" : "false");
             free(*mutex);
             *mutex = NULL;
             return create_new ? XP_ERROR_ALREADY_EXISTS : XP_ERROR_PLATFORM;
@@ -984,7 +994,7 @@ xp_error_t xp_semaphore_create(xp_semaphore_t** sem, const char* name, uint32_t 
     *sem = calloc(1, sizeof(struct xp_semaphore));
     if (!*sem) return XP_ERROR_OUT_OF_MEMORY;
     
-    normalize_name(name, (*sem)->name, sizeof((*sem)->name), "_sem");
+    normalize_name(name, (*sem)->name, sizeof((*sem)->name), NULL);
     
     /* Create named semaphore */
     (*sem)->sem = sem_open((*sem)->name, O_CREAT | O_EXCL, 0666, initial_count);
@@ -1081,7 +1091,7 @@ xp_error_t xp_event_create(xp_event_t** event, const char* name, bool manual_res
     *event = calloc(1, sizeof(struct xp_event));
     if (!*event) return XP_ERROR_OUT_OF_MEMORY;
     
-    normalize_name(name, (*event)->name, sizeof((*event)->name), "_event");
+    normalize_name(name, (*event)->name, sizeof((*event)->name), NULL);
     
     /* Create shared memory for the event */
     (*event)->shm_fd = shm_open((*event)->name, O_RDWR | O_CREAT | O_EXCL, 0666);

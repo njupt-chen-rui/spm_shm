@@ -21,6 +21,9 @@ typedef struct xp_rwlock {
     volatile uint32_t waiting_writers; /* 等待的写者数量 */
 } xp_rwlock_t;
 
+/* 读写锁指针类型 */
+typedef xp_rwlock_t* xp_rwlock_ptr_t;
+
 /* 事务类型 */
 typedef enum {
     XP_TX_READ_ONLY = 0,         /* 只读事务 */
@@ -44,7 +47,7 @@ typedef struct xp_transaction {
     uint64_t timeout;            /* 超时时间 */
     uint32_t* blocks;            /* 涉及的内存块 */
     uint32_t block_count;        /* 内存块数量 */
-    xp_rwlock_t* locks;          /* 持有的锁 */
+    xp_rwlock_t** locks;         /* 持有的锁 */
     uint32_t lock_count;        /* 锁数量 */
     volatile uint32_t status;    /* 事务状态 */
 } xp_transaction_t;
@@ -52,7 +55,7 @@ typedef struct xp_transaction {
 /* 同步管理器 */
 typedef struct xp_sync_manager {
     xp_mutex_t* global_mutex;    /* 全局互斥锁 */
-    xp_rwlock_t* rwlocks;        /* 读写锁数组 */
+    xp_rwlock_t** rwlocks;       /* 读写锁数组 */
     uint32_t rwlock_count;       /* 读写锁数量 */
     uint32_t max_rwlocks;        /* 最大读写锁数量 */
     xp_transaction_t* transactions; /* 事务数组 */

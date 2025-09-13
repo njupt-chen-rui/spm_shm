@@ -26,6 +26,7 @@ if(WIN32)
         message(STATUS "  Using MinGW")
     else()
         message(STATUS "  Using MSVC or native Windows")
+        add_definitions(-DXP_SHM_EXPORTS)
     endif()
 elseif(UNIX AND NOT APPLE)
     add_definitions(-DXP_LINUX)
@@ -53,6 +54,10 @@ set(LIB_HEADERS
 
 set(LIB_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/xp_shm_common.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/xp_memory_manager.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/xp_serialization.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/xp_sync_manager.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/xp_complex_data.c
 )
 
 # Platform-specific sources
@@ -121,6 +126,20 @@ if(BUILD_TESTS)
         add_test(NAME BasicTest COMMAND xp_test)
     endif()
     
+    # Add comprehensive test suite
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_xplatform_shm.c")
+        add_executable(xp_test_suite ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_xplatform_shm.c)
+        target_link_libraries(xp_test_suite xplatform_shm_static)
+        add_test(NAME FullTestSuite COMMAND xp_test_suite)
+    endif()
+    
+    # Add memory manager unit tests
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_memory_manager.c")
+        add_executable(xp_test_memory ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_memory_manager.c)
+        target_link_libraries(xp_test_memory xplatform_shm_static)
+        add_test(NAME MemoryManagerTests COMMAND xp_test_memory)
+    endif()
+    
     # Add producer-consumer test
     add_test(NAME ProducerConsumerTest
              COMMAND ${CMAKE_COMMAND} -E env
@@ -128,8 +147,8 @@ if(BUILD_TESTS)
              $<TARGET_FILE:xp_consumer> --count 10)
 endif()
 
-# Optional: Build examples (disabled until files are created)
-option(BUILD_EXAMPLES "Build example programs" OFF)
+# Optional: Build examples
+option(BUILD_EXAMPLES "Build example programs" ON)
 if(BUILD_EXAMPLES)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/example_simple.c")
         add_executable(example_simple ${CMAKE_CURRENT_SOURCE_DIR}/examples/example_simple.c)
@@ -140,6 +159,22 @@ if(BUILD_EXAMPLES)
         add_executable(example_advanced ${CMAKE_CURRENT_SOURCE_DIR}/examples/example_advanced.c)
         target_link_libraries(example_advanced xplatform_shm_static)
     endif()
+    
+    # Add specific example executables
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/example_memory_rw.c")
+        add_executable(example_memory_rw ${CMAKE_CURRENT_SOURCE_DIR}/examples/example_memory_rw.c)
+        target_link_libraries(example_memory_rw xplatform_shm_static)
+    endif()
+    
+    # Add any other example files found in examples directory
+    file(GLOB EXAMPLE_FILES "${CMAKE_CURRENT_SOURCE_DIR}/examples/example_*.c")
+    foreach(EXAMPLE_FILE ${EXAMPLE_FILES})
+        get_filename_component(EXAMPLE_NAME ${EXAMPLE_FILE} NAME_WE)
+        if(NOT TARGET ${EXAMPLE_NAME})
+            add_executable(${EXAMPLE_NAME} ${EXAMPLE_FILE})
+            target_link_libraries(${EXAMPLE_NAME} xplatform_shm_static)
+        endif()
+    endforeach()
 endif()
 
 # Installation rules
@@ -149,6 +184,17 @@ install(TARGETS xplatform_shm_static xplatform_shm_shared
         RUNTIME DESTINATION bin
         LIBRARY DESTINATION lib
         ARCHIVE DESTINATION lib)
+
+# Install additional test executables if they exist
+if(TARGET xp_test)
+    install(TARGETS xp_test
+            RUNTIME DESTINATION bin/tests)
+endif()
+
+if(TARGET xp_test_suite)
+    install(TARGETS xp_test_suite
+            RUNTIME DESTINATION bin/tests)
+endif()
 
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/include/xplatform_shm.h
         DESTINATION include)

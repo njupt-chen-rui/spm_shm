@@ -591,10 +591,10 @@ xp_error_t xp_sync_manager_commit_transaction(
     
     /* 释放所有锁 */
     for (uint32_t i = 0; i < transaction->lock_count; i++) {
-        if (transaction->locks[i].writers > 0) {
-            xp_rwlock_write_unlock(&transaction->locks[i]);
+        if (transaction->locks[i]->writers > 0) {
+            xp_rwlock_write_unlock(transaction->locks[i]);
         } else {
-            xp_rwlock_read_unlock(&transaction->locks[i]);
+            xp_rwlock_read_unlock(transaction->locks[i]);
         }
     }
     
@@ -663,10 +663,10 @@ xp_error_t xp_sync_manager_rollback_transaction(
     
     /* 释放所有锁 */
     for (uint32_t i = 0; i < transaction->lock_count; i++) {
-        if (transaction->locks[i].writers > 0) {
-            xp_rwlock_write_unlock(&transaction->locks[i]);
+        if (transaction->locks[i]->writers > 0) {
+            xp_rwlock_write_unlock(transaction->locks[i]);
         } else {
-            xp_rwlock_read_unlock(&transaction->locks[i]);
+            xp_rwlock_read_unlock(transaction->locks[i]);
         }
     }
     
@@ -803,7 +803,7 @@ xp_error_t xp_sync_manager_transaction_add_rwlock(
     }
     
     /* 重新分配锁数组 */
-    xp_rwlock_t* new_locks = realloc(transaction->locks, (transaction->lock_count + 1) * sizeof(xp_rwlock_t));
+    xp_rwlock_t** new_locks = realloc(transaction->locks, (transaction->lock_count + 1) * sizeof(xp_rwlock_t*));
     if (!new_locks) {
         /* 释放锁 */
         if (is_write_lock) {
@@ -816,8 +816,8 @@ xp_error_t xp_sync_manager_transaction_add_rwlock(
     }
     
     transaction->locks = new_locks;
-    /* 复制锁状态 */
-    memcpy(&transaction->locks[transaction->lock_count], rwlock, sizeof(xp_rwlock_t));
+    /* 复制锁指针 */
+    transaction->locks[transaction->lock_count] = rwlock;
     transaction->lock_count++;
     
     /* 释放全局互斥锁 */

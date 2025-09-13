@@ -161,9 +161,11 @@ XP_API xp_error_t xp_shm_open(
 XP_API void* xp_shm_get_address(xp_shm_handle_t* handle);
 XP_API size_t xp_shm_get_size(xp_shm_handle_t* handle);
 XP_API xp_shm_header_t* xp_shm_get_header(xp_shm_handle_t* handle);
+XP_API void* xp_shm_get_ptr(xp_shm_handle_t* handle, size_t* size);
 
 XP_API void xp_shm_close(xp_shm_handle_t* handle);
 XP_API void xp_shm_unlink(const char* name);
+XP_API xp_error_t xp_shm_expand(xp_shm_handle_t* handle, size_t new_size);
 
 /* Ring buffer operations */
 XP_API xp_error_t xp_shm_write(

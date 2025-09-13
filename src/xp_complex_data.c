@@ -487,7 +487,7 @@ xp_error_t xp_data_structure_get_config(
     
     /* 获取内存块信息以确定最大容量 */
     size_t total_size, used_size;
-    xp_memory_manager_get_stats(structure->manager->mem_mgr, &total_size, &used_size, NULL, NULL);
+    xp_memory_get_stats(structure->manager->mem_mgr, &total_size, &used_size, NULL, NULL);
     config->max_capacity = total_size / impl->element_size;
     
     return XP_SUCCESS;

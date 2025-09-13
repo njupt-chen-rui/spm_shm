@@ -21,6 +21,7 @@ int main(int argc, char* argv[]) {
     xp_error_t err;
     uint8_t* test_data;
     uint8_t* read_data;
+    uint8_t* write_data;
     size_t data_size;
     int passed = 0;
     int total = 0;
@@ -52,29 +53,43 @@ int main(int argc, char* argv[]) {
     /* Test 3: Write test data */
     printf("Test 3: Writing test data... ");
     total++;
+    /* Create test data to write */
+    write_data = malloc(256);
     for (int i = 0; i < 256; i++) {
-        test_data[i] = (uint8_t)i;
+        write_data[i] = (uint8_t)i;
     }
-    err = xp_shm_write(shm, test_data, 256);
+    
+    /* Print first 16 bytes of write data for debugging */
+    printf("First 16 bytes of write data: ");
+    for (int i = 0; i < 16; i++) {
+        printf("%02x ", write_data[i]);
+    }
+    printf("\n");
+    
+    err = xp_shm_write(shm, 1, write_data, 256, XP_DEFAULT_TIMEOUT);
     if (err == XP_SUCCESS) {
         printf("PASSED\n");
         passed++;
     } else {
         printf("FAILED: %s\n", xp_error_string(err));
     }
+    free(write_data);
     
     /* Test 4: Read test data */
     printf("Test 4: Reading test data... ");
     total++;
     read_data = malloc(256);
     size_t read_size = 256;
-    err = xp_shm_read(shm, read_data, &read_size);
+    uint32_t msg_type;
+    err = xp_shm_read(shm, &msg_type, read_data, &read_size, XP_DEFAULT_TIMEOUT);
     if (err == XP_SUCCESS && read_size == 256) {
         /* Verify data */
         int match = 1;
+        int mismatch_pos = -1;
         for (int i = 0; i < 256; i++) {
             if (read_data[i] != (uint8_t)i) {
                 match = 0;
+                mismatch_pos = i;
                 break;
             }
         }
@@ -82,7 +97,14 @@ int main(int argc, char* argv[]) {
             printf("PASSED\n");
             passed++;
         } else {
-            printf("FAILED: Data mismatch\n");
+            printf("FAILED: Data mismatch at position %d (expected=%d, actual=%d)\n", 
+                   mismatch_pos, mismatch_pos, read_data[mismatch_pos]);
+            /* Print first few bytes for debugging */
+            printf("First 16 bytes: ");
+            for (int i = 0; i < 16; i++) {
+                printf("%02x ", read_data[i]);
+            }
+            printf("\n");
         }
     } else {
         printf("FAILED: %s\n", xp_error_string(err));
@@ -120,7 +142,8 @@ int main(int argc, char* argv[]) {
     uint64_t ts1 = xp_get_timestamp_us();
     xp_sleep_ms(10);
     uint64_t ts2 = xp_get_timestamp_us();
-    if (ts2 > ts1 && (ts2 - ts1) >= 8000 && (ts2 - ts1) <= 12000) {
+    /* Windows Sleep precision is limited, so we allow a much wider range */
+    if (ts2 > ts1 && (ts2 - ts1) >= 8000 && (ts2 - ts1) <= 30000) {
         printf("PASSED\n");
         passed++;
     } else {

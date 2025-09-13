@@ -1,0 +1,55 @@
+# Makefile for testing memory manager
+# Usage: make -f Makefile.test
+
+CC = gcc
+CFLAGS = -Wall -Wextra -std=c99 -I./include -g
+LDFLAGS = -L./build -lxplatform_shm
+
+# Source directories
+SRC_DIR = src
+TEST_DIR = tests
+EXAMPLE_DIR = examples
+BUILD_DIR = build
+
+# Test executables
+TEST_MEMORY = $(BUILD_DIR)/xp_test_memory
+EXAMPLE_MEMORY_RW = $(BUILD_DIR)/example_memory_rw
+
+# Default target
+.PHONY: all clean test
+
+all: $(TEST_MEMORY) $(EXAMPLE_MEMORY_RW)
+
+# Build directory
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+# Test memory manager
+$(TEST_MEMORY): $(BUILD_DIR) $(TEST_DIR)/test_memory_manager.c
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_memory_manager.c $(LDFLAGS)
+
+# Example memory read/write
+$(EXAMPLE_MEMORY_RW): $(BUILD_DIR) $(EXAMPLE_DIR)/example_memory_rw.c
+	$(CC) $(CFLAGS) -o $@ $(EXAMPLE_DIR)/example_memory_rw.c $(LDFLAGS)
+
+# Run tests
+test: $(TEST_MEMORY)
+	@echo "Running memory manager tests..."
+	$(TEST_MEMORY)
+
+# Run example
+example: $(EXAMPLE_MEMORY_RW)
+	@echo "Running memory read/write example..."
+	$(EXAMPLE_MEMORY_RW) -w 5 -l
+
+# Clean up
+clean:
+	rm -f $(BUILD_DIR)/xp_test_memory $(BUILD_DIR)/example_memory_rw
+
+# Help
+help:
+	@echo "Targets:"
+	@echo "  all     - Build all test programs"
+	@echo "  test    - Run memory manager unit tests"
+	@echo "  example - Run memory read/write example"
+	@echo "  clean   - Clean build artifacts"

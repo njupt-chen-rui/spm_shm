@@ -31,7 +31,7 @@ typedef struct xp_memory_manager {
     uint32_t max_blocks;         /* 最大块数量 */
     size_t initial_size;         /* 初始大小 */
     size_t max_size;             /* 最大大小 */
-    size_t growth_factor;       /* 增长因子 */
+    double growth_factor;        /* 增长因子 */
     xp_mutex_t* mutex;           /* 互斥锁 */
 } xp_memory_manager_t;
 
@@ -41,7 +41,7 @@ typedef struct xp_memory_manager {
 #define XP_MEM_FLAG_EXPANDABLE   0x04    /* 块可扩展 */
 
 /* 创建内存管理器 */
-xp_error_t xp_memory_manager_create(
+XP_API xp_error_t xp_memory_manager_create(
     xp_memory_manager_t** manager,
     const char* name,
     size_t initial_size,
@@ -50,10 +50,10 @@ xp_error_t xp_memory_manager_create(
 );
 
 /* 销毁内存管理器 */
-void xp_memory_manager_destroy(xp_memory_manager_t* manager);
+XP_API void xp_memory_manager_destroy(xp_memory_manager_t* manager);
 
 /* 分配内存块 */
-xp_error_t xp_memory_allocate(
+XP_API xp_error_t xp_memory_allocate(
     xp_memory_manager_t* manager,
     size_t size,
     void** ptr,
@@ -61,20 +61,20 @@ xp_error_t xp_memory_allocate(
 );
 
 /* 扩展内存块 */
-xp_error_t xp_memory_expand(
+XP_API xp_error_t xp_memory_expand(
     xp_memory_manager_t* manager,
     uint32_t block_id,
     size_t new_size
 );
 
 /* 释放内存块 */
-xp_error_t xp_memory_free(
+XP_API xp_error_t xp_memory_free(
     xp_memory_manager_t* manager,
     uint32_t block_id
 );
 
 /* 获取内存块指针 */
-xp_error_t xp_memory_get_ptr(
+XP_API xp_error_t xp_memory_get_ptr(
     xp_memory_manager_t* manager,
     uint32_t block_id,
     void** ptr,
@@ -82,32 +82,32 @@ xp_error_t xp_memory_get_ptr(
 );
 
 /* 锁定内存块 */
-xp_error_t xp_memory_lock(
+XP_API xp_error_t xp_memory_lock(
     xp_memory_manager_t* manager,
     uint32_t block_id
 );
 
 /* 解锁内存块 */
-xp_error_t xp_memory_unlock(
+XP_API xp_error_t xp_memory_unlock(
     xp_memory_manager_t* manager,
     uint32_t block_id
 );
 
 /* 增加引用计数 */
-xp_error_t xp_memory_add_ref(
+XP_API xp_error_t xp_memory_add_ref(
     xp_memory_manager_t* manager,
     uint32_t block_id
 );
 
 /* 减少引用计数 */
-xp_error_t xp_memory_release_ref(
+XP_API xp_error_t xp_memory_release_ref(
     xp_memory_manager_t* manager,
     uint32_t block_id,
     uint32_t* ref_count
 );
 
 /* 获取内存统计信息 */
-xp_error_t xp_memory_get_stats(
+XP_API xp_error_t xp_memory_get_stats(
     xp_memory_manager_t* manager,
     size_t* total_size,
     size_t* used_size,
@@ -116,7 +116,7 @@ xp_error_t xp_memory_get_stats(
 );
 
 /* 获取内存块信息 */
-xp_error_t xp_memory_get_block_info(
+XP_API xp_error_t xp_memory_get_block_info(
     xp_memory_manager_t* manager,
     uint32_t block_id,
     size_t* size,
