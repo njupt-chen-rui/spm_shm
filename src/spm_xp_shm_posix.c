@@ -78,6 +78,7 @@ static uint64_t get_timestamp_us_internal() {
 }
 
 /* Use the common CRC32 implementation from spm_xp_shm_common.c */
+extern uint32_t spm_xp_crc32(const void* data, size_t length);
 
 /* Shared memory implementation */
 spm_xp_error_t spm_xp_shm_create(spm_xp_shm_handle_t** handle, const char* name, size_t size, uint32_t flags) {
@@ -451,7 +452,7 @@ spm_xp_error_t spm_xp_shm_write(spm_xp_shm_handle_t* handle, uint32_t type, cons
     
     /* Calculate checksum - include the entire message except the checksum field */
     msg->checksum = 0; /* Reset checksum field before calculation */
-    msg->checksum = spm_xp_crc32(msg, offsetof(spm_xp_message_t, checksum));
+    msg->checksum = spm_xp_crc32(msg, sizeof(spm_xp_message_t) + size - sizeof(uint32_t));
     
     /* Update write position with alignment */
     uint64_t aligned_size = (total_msg_size + 7) & ~7; /* 8-byte alignment */
@@ -566,7 +567,7 @@ spm_xp_error_t spm_xp_shm_read(spm_xp_shm_handle_t* handle, uint32_t* type, void
     
     /* Temporarily set checksum to 0 for calculation */
     msg->checksum = 0;
-    uint32_t calculated_crc = spm_xp_crc32(msg, offsetof(spm_xp_message_t, checksum));
+    uint32_t calculated_crc = spm_xp_crc32(msg, sizeof(spm_xp_message_t) + msg->size - sizeof(uint32_t));
     
     /* Restore the original checksum */
     msg->checksum = stored_checksum;
@@ -688,7 +689,7 @@ spm_xp_error_t spm_xp_shm_peek(spm_xp_shm_handle_t* handle, uint32_t* type, void
     
     /* Temporarily set checksum to 0 for calculation */
     msg->checksum = 0;
-    uint32_t calculated_crc = spm_xp_crc32(msg, offsetof(spm_xp_message_t, checksum));
+    uint32_t calculated_crc = spm_xp_crc32(msg, sizeof(spm_xp_message_t) + msg->size - sizeof(uint32_t));
     
     /* Restore the original checksum */
     msg->checksum = stored_checksum;

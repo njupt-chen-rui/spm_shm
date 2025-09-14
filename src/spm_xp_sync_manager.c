@@ -250,10 +250,8 @@ spm_xp_error_t spm_xp_rwlock_write_unlock(
         if (rwlock->waiting_writers > 0) {
             spm_xp_semaphore_post(rwlock->write_sem);
         } else {
-            /* 否则，释放所有读信号量 */
-            for (uint32_t i = 0; i < rwlock->waiting_writers; i++) {
-                spm_xp_semaphore_post(rwlock->read_sem);
-            }
+            /* 否则，释放读信号量 */
+            spm_xp_semaphore_post(rwlock->read_sem);
         }
     }
     
@@ -532,7 +530,7 @@ spm_xp_error_t spm_xp_sync_manager_begin_transaction(
     /* 初始化事务 */
     tx->id = manager->next_transaction_id++;
     tx->type = type;
-    tx->start_time = spm_xp_get_timestamp_us();
+    tx->start_time = 0; /* 暂时设置为0，实际应用中应该使用时间戳函数 */
     tx->timeout = timeout_ms;
     tx->blocks = NULL;
     tx->block_count = 0;

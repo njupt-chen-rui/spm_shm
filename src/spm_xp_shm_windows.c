@@ -91,6 +91,7 @@ static uint64_t get_timestamp_us_internal() {
 }
 
 /* Use the common CRC32 implementation from spm_xp_shm_common.c */
+extern uint32_t spm_xp_crc32(const void* data, size_t length);
 
 /* Shared memory implementation */
 spm_xp_error_t spm_xp_shm_create(spm_xp_shm_handle_t** handle, const char* name, size_t size, uint32_t flags) {
@@ -842,11 +843,6 @@ spm_xp_error_t spm_xp_mutex_create(spm_xp_mutex_t** mutex, const char* name, boo
         DWORD error = GetLastError();
         printf("GetLastError() = %d\n", error);
         
-        free(*mutex);
-        *mutex = NULL;
-        return SPM_XP_ERROR_PLATFORM;
-    }
-    if (!(*mutex)->handle) {
         free(*mutex);
         *mutex = NULL;
         return SPM_XP_ERROR_PLATFORM;
