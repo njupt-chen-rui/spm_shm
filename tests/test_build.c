@@ -6,7 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "xplatform_shm.h"
+#include "spm_xp_shm.h"
 
 int main(int argc, char* argv[]) {
     printf("Cross-Platform Shared Memory Library Build Test\n");
@@ -14,26 +14,26 @@ int main(int argc, char* argv[]) {
     
     /* Test error string function */
     printf("Testing error strings:\n");
-    for (int i = 0; i <= XP_ERROR_LIMIT_EXCEEDED; i++) {
-        printf("  Error %d: %s\n", i, xp_error_string((xp_error_t)i));
+    for (int i = 0; i <= SPM_XP_ERROR_LIMIT_EXCEEDED; i++) {
+        printf("  Error %d: %s\n", i, spm_xp_error_string((spm_xp_error_t)i));
     }
     
     /* Test timestamp function */
     printf("\nTesting timestamp:\n");
-    uint64_t ts = xp_get_timestamp_us();
+    uint64_t ts = spm_xp_get_timestamp_us();
     printf("  Current timestamp: %llu microseconds\n", (unsigned long long)ts);
     
     /* Test CRC32 function */
     printf("\nTesting CRC32:\n");
     const char* test_data = "Hello, World!";
-    uint32_t crc = xp_crc32(test_data, strlen(test_data));
+    uint32_t crc = spm_xp_crc32(test_data, strlen(test_data));
     printf("  CRC32 of '%s': 0x%08X\n", test_data, crc);
     
     /* Test sleep function */
     printf("\nTesting sleep (100ms)...\n");
-    uint64_t before = xp_get_timestamp_us();
-    xp_sleep_ms(100);
-    uint64_t after = xp_get_timestamp_us();
+    uint64_t before = spm_xp_get_timestamp_us();
+    spm_xp_sleep_ms(100);
+    uint64_t after = spm_xp_get_timestamp_us();
     printf("  Actual sleep time: %.2f ms\n", (after - before) / 1000.0);
     
     /* Print compilation info */
@@ -59,9 +59,9 @@ int main(int argc, char* argv[]) {
 #endif
     
     printf("\n  Shared Memory Version: %d.%d.%d\n", 
-           XP_SHM_VERSION_MAJOR, XP_SHM_VERSION_MINOR, XP_SHM_VERSION_PATCH);
-    printf("  Protocol Version: %d\n", XP_SHM_PROTOCOL_VERSION);
-    printf("  Magic Number: 0x%08X\n", XP_SHM_MAGIC);
+           SPM_XP_SHM_VERSION_MAJOR, SPM_XP_SHM_VERSION_MINOR, SPM_XP_SHM_VERSION_PATCH);
+    printf("  Protocol Version: %d\n", SPM_XP_SHM_PROTOCOL_VERSION);
+    printf("  Magic Number: 0x%08X\n", SPM_XP_SHM_MAGIC);
     
     printf("\nBuild test completed successfully!\n");
     return 0;

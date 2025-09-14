@@ -99,10 +99,10 @@ Docker     ❌     ❌      ✅     ✅      ✅
 ```mermaid
 graph LR
     subgraph "核心 API"
-        API1[xp_shm_create]
-        API2[xp_shm_open]
-        API3[xp_mutex_create]
-        API4[xp_semaphore_create]
+        API1[spm_xp_shm_create]
+        API2[spm_xp_shm_open]
+        API3[spm_xp_mutex_create]
+        API4[spm_xp_semaphore_create]
     end
     
     subgraph "平台实现"
@@ -213,9 +213,9 @@ RUN cmake -B build && cmake --build build
 
 ### 2. 错误处理
 ```c
-xp_error_t err = xp_shm_create(...);
-if (err != XP_SUCCESS) {
-    log_error("Failed: %s", xp_error_string(err));
+spm_xp_error_t err = spm_xp_shm_create(...);
+if (err != SPM_XP_SUCCESS) {
+    log_error("Failed: %s", spm_xp_error_string(err));
     // 清理资源
     // 重试或降级
 }
@@ -225,10 +225,10 @@ if (err != XP_SUCCESS) {
 ```c
 // RAII 模式 (C++)
 class ShmGuard {
-    xp_shm_handle_t* handle;
+    spm_xp_shm_handle_t* handle;
 public:
     ~ShmGuard() { 
-        if (handle) xp_shm_close(handle); 
+        if (handle) spm_xp_shm_close(handle); 
     }
 };
 ```

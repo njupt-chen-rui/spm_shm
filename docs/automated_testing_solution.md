@@ -200,9 +200,9 @@ class TestEnvironment:
         
         # 平台特定的编译标志
         self.compile_flags = {
-            TestPlatform.MINGW: ["-Iinclude", "-Lbuild", "-lxplatform_shm", "-lkernel32"],
-            TestPlatform.CYGWIN: ["-Iinclude", "-Lbuild", "-lxplatform_shm", "-lpthread"],
-            TestPlatform.NATIVE_WINDOWS: ["/Iinclude", "/LIBPATH:build", "xplatform_shm.lib"]
+            TestPlatform.MINGW: ["-Iinclude", "-Lbuild", "-lspm_xp_shm", "-lkernel32"],
+            TestPlatform.CYGWIN: ["-Iinclude", "-Lbuild", "-lspm_xp_shm", "-lpthread"],
+            TestPlatform.NATIVE_WINDOWS: ["/Iinclude", "/LIBPATH:build", "spm_xp_shm.lib"]
         }
     
     def compile_program(self, source_file: str, output_file: str, 
@@ -755,8 +755,8 @@ class MinGWToCygwinTest(TestCase):
     
     def setup(self) -> bool:
         # 准备生产者和消费者程序
-        producer_source = "examples/xp_producer.c"
-        consumer_source = "examples/xp_consumer.c"
+        producer_source = "examples/spm_xp_producer.c"
+        consumer_source = "examples/spm_xp_consumer.c"
         
         self.producer_binary = os.path.join(self.environment.build_dir, "producer_mingw.exe")
         self.consumer_binary = os.path.join(self.environment.build_dir, "consumer_cygwin.exe")
@@ -873,8 +873,8 @@ class ThroughputTest(TestCase):
     
     def setup(self) -> bool:
         # 准备生产者和消费者程序
-        producer_source = "examples/xp_producer.c"
-        consumer_source = "examples/xp_consumer.c"
+        producer_source = "examples/spm_xp_producer.c"
+        consumer_source = "examples/spm_xp_consumer.c"
         
         producer_suffix = "mingw" if self.producer_platform == TestPlatform.MINGW else "cygwin" if self.producer_platform == TestPlatform.CYGWIN else "msvc"
         consumer_suffix = "mingw" if self.consumer_platform == TestPlatform.MINGW else "cygwin" if self.consumer_platform == TestPlatform.CYGWIN else "msvc"
@@ -1001,8 +1001,8 @@ class LatencyTest(TestCase):
     
     def setup(self) -> bool:
         # 准备生产者和消费者程序
-        producer_source = "examples/xp_producer.c"
-        consumer_source = "examples/xp_consumer.c"
+        producer_source = "examples/spm_xp_producer.c"
+        consumer_source = "examples/spm_xp_consumer.c"
         
         producer_suffix = "mingw" if self.producer_platform == TestPlatform.MINGW else "cygwin" if self.producer_platform == TestPlatform.CYGWIN else "msvc"
         consumer_suffix = "mingw" if self.consumer_platform == TestPlatform.MINGW else "cygwin" if self.consumer_platform == TestPlatform.CYGWIN else "msvc"

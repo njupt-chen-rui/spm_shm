@@ -44,7 +44,7 @@ make -j$(nproc)
 
 echo
 echo "Running memory manager unit tests..."
-if ./xp_test_memory; then
+if ./spm_xp_test_memory; then
     echo "✓ Unit tests passed successfully"
 else
     echo "✗ Unit tests failed"

@@ -12,42 +12,42 @@
 验证各平台环境下共享内存创建功能的正确性。
 
 #### 测试步骤
-1. 调用 `xp_shm_create()` 创建共享内存
-2. 验证返回值为 `XP_SUCCESS`
+1. 调用 `spm_xp_shm_create()` 创建共享内存
+2. 验证返回值为 `SPM_XP_SUCCESS`
 3. 检查返回的句柄不为NULL
 4. 验证共享内存大小与请求大小一致
 
 #### 测试代码示例
 ```c
-xp_error_t test_shm_create() {
-    xp_shm_handle_t* handle = NULL;
+spm_xp_error_t test_shm_create() {
+    spm_xp_shm_handle_t* handle = NULL;
     size_t test_size = 1024 * 1024; // 1MB
     
     // 测试正常创建
-    xp_error_t err = xp_shm_create(&handle, "test_create", test_size, XP_FLAG_CREATE_NEW);
-    if (err != XP_SUCCESS) {
-        printf("Failed to create shared memory: %s\n", xp_error_string(err));
+    spm_xp_error_t err = spm_xp_shm_create(&handle, "test_create", test_size, SPM_XP_FLAG_CREATE_NEW);
+    if (err != SPM_XP_SUCCESS) {
+        printf("Failed to create shared memory: %s\n", spm_xp_error_string(err));
         return err;
     }
     
     // 验证句柄
     if (handle == NULL) {
         printf("Handle is NULL after successful creation\n");
-        return XP_ERROR_PLATFORM;
+        return SPM_XP_ERROR_PLATFORM;
     }
     
     // 验证大小
-    size_t actual_size = xp_shm_get_size(handle);
-    if (actual_size < test_size + sizeof(xp_shm_header_t)) {
+    size_t actual_size = spm_xp_shm_get_size(handle);
+    if (actual_size < test_size + sizeof(spm_xp_shm_header_t)) {
         printf("Size mismatch: requested %zu, got %zu\n", test_size, actual_size);
-        return XP_ERROR_PLATFORM;
+        return SPM_XP_ERROR_PLATFORM;
     }
     
     // 清理
-    xp_shm_close(handle);
-    xp_shm_unlink("test_create");
+    spm_xp_shm_close(handle);
+    spm_xp_shm_unlink("test_create");
     
-    return XP_SUCCESS;
+    return SPM_XP_SUCCESS;
 }
 ```
 
@@ -77,46 +77,46 @@ xp_error_t test_shm_create() {
 
 #### 测试代码示例
 ```c
-xp_error_t test_shm_open() {
-    xp_shm_handle_t* handle1 = NULL;
-    xp_shm_handle_t* handle2 = NULL;
+spm_xp_error_t test_shm_open() {
+    spm_xp_shm_handle_t* handle1 = NULL;
+    spm_xp_shm_handle_t* handle2 = NULL;
     const char* test_name = "test_open";
     size_t test_size = 1024;
     
     // 创建共享内存
-    xp_error_t err = xp_shm_create(&handle1, test_name, test_size, XP_FLAG_CREATE_NEW);
-    if (err != XP_SUCCESS) {
+    spm_xp_error_t err = spm_xp_shm_create(&handle1, test_name, test_size, SPM_XP_FLAG_CREATE_NEW);
+    if (err != SPM_XP_SUCCESS) {
         return err;
     }
     
     // 写入测试数据
-    void* addr1 = xp_shm_get_address(handle1);
+    void* addr1 = spm_xp_shm_get_address(handle1);
     if (addr1) {
-        strcpy((char*)addr1 + sizeof(xp_shm_header_t), "Test Data");
+        strcpy((char*)addr1 + sizeof(spm_xp_shm_header_t), "Test Data");
     }
     
     // 从另一个句柄打开
-    err = xp_shm_open(&handle2, test_name, false);
-    if (err != XP_SUCCESS) {
-        xp_shm_close(handle1);
-        xp_shm_unlink(test_name);
+    err = spm_xp_shm_open(&handle2, test_name, false);
+    if (err != SPM_XP_SUCCESS) {
+        spm_xp_shm_close(handle1);
+        spm_xp_shm_unlink(test_name);
         return err;
     }
     
     // 验证数据
-    void* addr2 = xp_shm_get_address(handle2);
+    void* addr2 = spm_xp_shm_get_address(handle2);
     if (addr2) {
-        char* data = (char*)addr2 + sizeof(xp_shm_header_t);
+        char* data = (char*)addr2 + sizeof(spm_xp_shm_header_t);
         if (strcmp(data, "Test Data") != 0) {
             printf("Data mismatch: expected 'Test Data', got '%s'\n", data);
-            err = XP_ERROR_CORRUPTED;
+            err = SPM_XP_ERROR_CORRUPTED;
         }
     }
     
     // 清理
-    xp_shm_close(handle1);
-    xp_shm_close(handle2);
-    xp_shm_unlink(test_name);
+    spm_xp_shm_close(handle1);
+    spm_xp_shm_close(handle2);
+    spm_xp_shm_unlink(test_name);
     
     return err;
 }
@@ -142,19 +142,19 @@ xp_error_t test_shm_open() {
 #### 测试步骤
 1. 创建共享内存
 2. 准备测试数据
-3. 使用 `xp_shm_write()` 写入数据
+3. 使用 `spm_xp_shm_write()` 写入数据
 4. 验证写入成功
 
 #### 测试代码示例
 ```c
-xp_error_t test_shm_write() {
-    xp_shm_handle_t* handle = NULL;
+spm_xp_error_t test_shm_write() {
+    spm_xp_shm_handle_t* handle = NULL;
     const char* test_name = "test_write";
     size_t test_size = 1024;
     
     // 创建共享内存
-    xp_error_t err = xp_shm_create(&handle, test_name, test_size, XP_FLAG_CREATE_NEW);
-    if (err != XP_SUCCESS) {
+    spm_xp_error_t err = spm_xp_shm_create(&handle, test_name, test_size, SPM_XP_FLAG_CREATE_NEW);
+    if (err != SPM_XP_SUCCESS) {
         return err;
     }
     
@@ -164,25 +164,25 @@ xp_error_t test_shm_write() {
     size_t data_len = strlen(test_data) + 1;
     
     // 写入数据
-    err = xp_shm_write(handle, data_type, test_data, data_len, 1000);
-    if (err != XP_SUCCESS) {
-        printf("Failed to write data: %s\n", xp_error_string(err));
-        xp_shm_close(handle);
-        xp_shm_unlink(test_name);
+    err = spm_xp_shm_write(handle, data_type, test_data, data_len, 1000);
+    if (err != SPM_XP_SUCCESS) {
+        printf("Failed to write data: %s\n", spm_xp_error_string(err));
+        spm_xp_shm_close(handle);
+        spm_xp_shm_unlink(test_name);
         return err;
     }
     
     // 验证写入统计
-    xp_shm_header_t* header = xp_shm_get_header(handle);
+    spm_xp_shm_header_t* header = spm_xp_shm_get_header(handle);
     if (header && header->total_writes != 1) {
         printf("Write count mismatch: expected 1, got %llu\n", 
                (unsigned long long)header->total_writes);
-        err = XP_ERROR_CORRUPTED;
+        err = SPM_XP_ERROR_CORRUPTED;
     }
     
     // 清理
-    xp_shm_close(handle);
-    xp_shm_unlink(test_name);
+    spm_xp_shm_close(handle);
+    spm_xp_shm_unlink(test_name);
     
     return err;
 }
@@ -207,20 +207,20 @@ xp_error_t test_shm_write() {
 
 #### 测试步骤
 1. 创建共享内存并写入数据
-2. 使用 `xp_shm_read()` 读取数据
+2. 使用 `spm_xp_shm_read()` 读取数据
 3. 验证读取的数据与写入一致
 4. 验证读取统计正确更新
 
 #### 测试代码示例
 ```c
-xp_error_t test_shm_read() {
-    xp_shm_handle_t* handle = NULL;
+spm_xp_error_t test_shm_read() {
+    spm_xp_shm_handle_t* handle = NULL;
     const char* test_name = "test_read";
     size_t test_size = 1024;
     
     // 创建共享内存
-    xp_error_t err = xp_shm_create(&handle, test_name, test_size, XP_FLAG_CREATE_NEW);
-    if (err != XP_SUCCESS) {
+    spm_xp_error_t err = spm_xp_shm_create(&handle, test_name, test_size, SPM_XP_FLAG_CREATE_NEW);
+    if (err != SPM_XP_SUCCESS) {
         return err;
     }
     
@@ -229,10 +229,10 @@ xp_error_t test_shm_read() {
     uint32_t data_type = 1;
     size_t data_len = strlen(original_data) + 1;
     
-    err = xp_shm_write(handle, data_type, original_data, data_len, 1000);
-    if (err != XP_SUCCESS) {
-        xp_shm_close(handle);
-        xp_shm_unlink(test_name);
+    err = spm_xp_shm_write(handle, data_type, original_data, data_len, 1000);
+    if (err != SPM_XP_SUCCESS) {
+        spm_xp_shm_close(handle);
+        spm_xp_shm_unlink(test_name);
         return err;
     }
     
@@ -241,37 +241,37 @@ xp_error_t test_shm_read() {
     uint32_t read_type = 0;
     size_t read_size = sizeof(read_data);
     
-    err = xp_shm_read(handle, &read_type, read_data, &read_size, 1000);
-    if (err != XP_SUCCESS) {
-        printf("Failed to read data: %s\n", xp_error_string(err));
-        xp_shm_close(handle);
-        xp_shm_unlink(test_name);
+    err = spm_xp_shm_read(handle, &read_type, read_data, &read_size, 1000);
+    if (err != SPM_XP_SUCCESS) {
+        printf("Failed to read data: %s\n", spm_xp_error_string(err));
+        spm_xp_shm_close(handle);
+        spm_xp_shm_unlink(test_name);
         return err;
     }
     
     // 验证数据
     if (read_type != data_type) {
         printf("Type mismatch: expected %u, got %u\n", data_type, read_type);
-        err = XP_ERROR_CORRUPTED;
+        err = SPM_XP_ERROR_CORRUPTED;
     } else if (read_size != data_len) {
         printf("Size mismatch: expected %zu, got %zu\n", data_len, read_size);
-        err = XP_ERROR_CORRUPTED;
+        err = SPM_XP_ERROR_CORRUPTED;
     } else if (strcmp(read_data, original_data) != 0) {
         printf("Data mismatch: expected '%s', got '%s'\n", original_data, read_data);
-        err = XP_ERROR_CORRUPTED;
+        err = SPM_XP_ERROR_CORRUPTED;
     }
     
     // 验证读取统计
-    xp_shm_header_t* header = xp_shm_get_header(handle);
+    spm_xp_shm_header_t* header = spm_xp_shm_get_header(handle);
     if (header && header->total_reads != 1) {
         printf("Read count mismatch: expected 1, got %llu\n", 
                (unsigned long long)header->total_reads);
-        err = XP_ERROR_CORRUPTED;
+        err = SPM_XP_ERROR_CORRUPTED;
     }
     
     // 清理
-    xp_shm_close(handle);
-    xp_shm_unlink(test_name);
+    spm_xp_shm_close(handle);
+    spm_xp_shm_unlink(test_name);
     
     return err;
 }
@@ -297,40 +297,40 @@ xp_error_t test_shm_read() {
 #### 测试步骤
 1. 创建共享内存
 2. 执行一些读写操作
-3. 使用 `xp_shm_close()` 关闭句柄
+3. 使用 `spm_xp_shm_close()` 关闭句柄
 4. 验证资源正确释放
 
 #### 测试代码示例
 ```c
-xp_error_t test_shm_close() {
-    xp_shm_handle_t* handle = NULL;
+spm_xp_error_t test_shm_close() {
+    spm_xp_shm_handle_t* handle = NULL;
     const char* test_name = "test_close";
     size_t test_size = 1024;
     
     // 创建共享内存
-    xp_error_t err = xp_shm_create(&handle, test_name, test_size, XP_FLAG_CREATE_NEW);
-    if (err != XP_SUCCESS) {
+    spm_xp_error_t err = spm_xp_shm_create(&handle, test_name, test_size, SPM_XP_FLAG_CREATE_NEW);
+    if (err != SPM_XP_SUCCESS) {
         return err;
     }
     
     // 执行一些操作
     const char* test_data = "Test Data";
-    xp_shm_write(handle, 1, test_data, strlen(test_data) + 1, 1000);
+    spm_xp_shm_write(handle, 1, test_data, strlen(test_data) + 1, 1000);
     
     // 获取句柄信息用于验证
-    void* addr_before = xp_shm_get_address(handle);
-    size_t size_before = xp_shm_get_size(handle);
+    void* addr_before = spm_xp_shm_get_address(handle);
+    size_t size_before = spm_xp_shm_get_size(handle);
     
     // 关闭句柄
-    xp_shm_close(handle);
+    spm_xp_shm_close(handle);
     handle = NULL;
     
     // 尝试重新打开以验证资源释放
-    err = xp_shm_open(&handle, test_name, false);
-    if (err == XP_SUCCESS) {
+    err = spm_xp_shm_open(&handle, test_name, false);
+    if (err == SPM_XP_SUCCESS) {
         // 如果成功打开，验证内存内容
-        void* addr_after = xp_shm_get_address(handle);
-        size_t size_after = xp_shm_get_size(handle);
+        void* addr_after = spm_xp_shm_get_address(handle);
+        size_t size_after = spm_xp_shm_get_size(handle);
         
         if (addr_after == addr_before && size_after == size_before) {
             printf("Memory regions match after close/reopen\n");
@@ -338,15 +338,15 @@ xp_error_t test_shm_close() {
             printf("Warning: Memory regions differ after close/reopen\n");
         }
         
-        xp_shm_close(handle);
+        spm_xp_shm_close(handle);
     } else {
         printf("Shared memory was properly cleaned up after close\n");
     }
     
     // 清理
-    xp_shm_unlink(test_name);
+    spm_xp_shm_unlink(test_name);
     
-    return XP_SUCCESS;
+    return SPM_XP_SUCCESS;
 }
 ```
 
@@ -369,46 +369,46 @@ xp_error_t test_shm_close() {
 
 #### 测试步骤
 1. 创建共享内存
-2. 使用 `xp_shm_unlink()` 清理资源
+2. 使用 `spm_xp_shm_unlink()` 清理资源
 3. 验证共享内存已被删除
 4. 尝试重新访问已删除的共享内存
 
 #### 测试代码示例
 ```c
-xp_error_t test_shm_unlink() {
-    xp_shm_handle_t* handle = NULL;
+spm_xp_error_t test_shm_unlink() {
+    spm_xp_shm_handle_t* handle = NULL;
     const char* test_name = "test_unlink";
     size_t test_size = 1024;
     
     // 创建共享内存
-    xp_error_t err = xp_shm_create(&handle, test_name, test_size, XP_FLAG_CREATE_NEW);
-    if (err != XP_SUCCESS) {
+    spm_xp_error_t err = spm_xp_shm_create(&handle, test_name, test_size, SPM_XP_FLAG_CREATE_NEW);
+    if (err != SPM_XP_SUCCESS) {
         return err;
     }
     
     // 写入一些数据
     const char* test_data = "Test Data for Unlink";
-    xp_shm_write(handle, 1, test_data, strlen(test_data) + 1, 1000);
+    spm_xp_shm_write(handle, 1, test_data, strlen(test_data) + 1, 1000);
     
     // 关闭句柄
-    xp_shm_close(handle);
+    spm_xp_shm_close(handle);
     handle = NULL;
     
     // 清理共享内存
-    xp_shm_unlink(test_name);
+    spm_xp_shm_unlink(test_name);
     
     // 尝试重新打开已删除的共享内存
-    err = xp_shm_open(&handle, test_name, false);
-    if (err == XP_SUCCESS) {
+    err = spm_xp_shm_open(&handle, test_name, false);
+    if (err == SPM_XP_SUCCESS) {
         printf("Warning: Shared memory still accessible after unlink\n");
-        xp_shm_close(handle);
-        return XP_ERROR_PLATFORM;
-    } else if (err == XP_ERROR_NOT_FOUND) {
+        spm_xp_shm_close(handle);
+        return SPM_XP_ERROR_PLATFORM;
+    } else if (err == SPM_XP_ERROR_NOT_FOUND) {
         printf("Shared memory properly unlinked\n");
-        return XP_SUCCESS;
+        return SPM_XP_SUCCESS;
     } else {
         printf("Unexpected error when opening unlinked memory: %s\n", 
-               xp_error_string(err));
+               spm_xp_error_string(err));
         return err;
     }
 }
@@ -436,7 +436,7 @@ xp_error_t test_shm_unlink() {
    pacman -S mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake
    
    # 编译测试程序
-   gcc -o test_mingw tests/test_basic_functionality.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lkernel32
+   gcc -o test_mingw tests/test_basic_functionality.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lkernel32
    ```
 
 2. **Cygwin环境**
@@ -445,13 +445,13 @@ xp_error_t test_shm_unlink() {
    apt-cyg install gcc-core make
    
    # 编译测试程序
-   gcc -o test_cygwin tests/test_basic_functionality.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lpthread
+   gcc -o test_cygwin tests/test_basic_functionality.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lpthread
    ```
 
 3. **原生Windows环境**
    ```cmd
    # 使用Visual Studio Developer Command Prompt
-   cl /Fe:test_msvc tests/test_basic_functionality.c src/xp_shm_windows.c src/xp_shm_common.c /Iinclude
+   cl /Fe:test_msvc tests/test_basic_functionality.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c /Iinclude
    ```
 
 ### 测试执行
@@ -483,12 +483,12 @@ xp_error_t test_shm_unlink() {
 ### 测试结果分析
 
 #### 通过标准
-- 所有测试用例返回 `XP_SUCCESS`
+- 所有测试用例返回 `SPM_XP_SUCCESS`
 - 无内存泄漏
 - 无崩溃或异常
 
 #### 失败标准
-- 任何测试用例返回非 `XP_SUCCESS` 错误码
+- 任何测试用例返回非 `SPM_XP_SUCCESS` 错误码
 - 检测到内存泄漏
 - 程序崩溃或异常终止
 

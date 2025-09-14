@@ -48,12 +48,12 @@
 
 | 测试ID | 测试名称 | 测试描述 | 预期结果 | 测试方法 |
 |--------|----------|----------|----------|----------|
-| BF-001 | 共享内存创建 | 测试各平台创建共享内存的能力 | 成功创建共享内存区域 | 调用`xp_shm_create()`并验证返回值 |
-| BF-002 | 共享内存连接 | 测试各平台连接现有共享内存的能力 | 成功连接到已创建的共享内存 | 调用`xp_shm_open()`并验证返回值 |
+| BF-001 | 共享内存创建 | 测试各平台创建共享内存的能力 | 成功创建共享内存区域 | 调用`spm_xp_shm_create()`并验证返回值 |
+| BF-002 | 共享内存连接 | 测试各平台连接现有共享内存的能力 | 成功连接到已创建的共享内存 | 调用`spm_xp_shm_open()`并验证返回值 |
 | BF-003 | 基本数据写入 | 测试向共享内存写入数据的能力 | 数据成功写入且可读 | 写入测试数据并验证 |
 | BF-004 | 基本数据读取 | 测试从共享内存读取数据的能力 | 读取的数据与写入一致 | 读取之前写入的数据并验证 |
-| BF-005 | 共享内存关闭 | 测试正确关闭共享内存句柄 | 资源正确释放 | 调用`xp_shm_close()`并检查资源释放 |
-| BF-006 | 共享内存清理 | 测试清理共享内存资源 | 共享内存被正确删除 | 调用`xp_shm_unlink()`并验证 |
+| BF-005 | 共享内存关闭 | 测试正确关闭共享内存句柄 | 资源正确释放 | 调用`spm_xp_shm_close()`并检查资源释放 |
+| BF-006 | 共享内存清理 | 测试清理共享内存资源 | 共享内存被正确删除 | 调用`spm_xp_shm_unlink()`并验证 |
 
 ### 2. 跨平台互操作性测试
 
@@ -285,32 +285,32 @@ run_test() {
     # 编译生产者
     case $producer_compiler in
         "mingw")
-            $MINGW_GCC -o build/producer_mingw.exe examples/xp_producer.c \
-                -Iinclude -Lbuild -lxplatform_shm -lkernel32
+            $MINGW_GCC -o build/producer_mingw.exe examples/spm_xp_producer.c \
+                -Iinclude -Lbuild -lspm_xp_shm -lkernel32
             ;;
         "cygwin")
-            $CYGWIN_GCC -o build/producer_cygwin.exe examples/xp_producer.c \
-                -Iinclude -Lbuild -lxplatform_shm -lpthread
+            $CYGWIN_GCC -o build/producer_cygwin.exe examples/spm_xp_producer.c \
+                -Iinclude -Lbuild -lspm_xp_shm -lpthread
             ;;
         "msvc")
-            $MSVC_CL /Fe:build/producer_msvc.exe examples/xp_producer.c \
-                /Iinclude /link /LIBPATH:build xplatform_shm.lib
+            $MSVC_CL /Fe:build/producer_msvc.exe examples/spm_xp_producer.c \
+                /Iinclude /link /LIBPATH:build spm_xp_shm.lib
             ;;
     esac
     
     # 编译消费者
     case $consumer_compiler in
         "mingw")
-            $MINGW_GCC -o build/consumer_mingw.exe examples/xp_consumer.c \
-                -Iinclude -Lbuild -lxplatform_shm -lkernel32
+            $MINGW_GCC -o build/consumer_mingw.exe examples/spm_xp_consumer.c \
+                -Iinclude -Lbuild -lspm_xp_shm -lkernel32
             ;;
         "cygwin")
-            $CYGWIN_GCC -o build/consumer_cygwin.exe examples/xp_consumer.c \
-                -Iinclude -Lbuild -lxplatform_shm -lpthread
+            $CYGWIN_GCC -o build/consumer_cygwin.exe examples/spm_xp_consumer.c \
+                -Iinclude -Lbuild -lspm_xp_shm -lpthread
             ;;
         "msvc")
-            $MSVC_CL /Fe:build/consumer_msvc.exe examples/xp_consumer.c \
-                /Iinclude /link /LIBPATH:build xplatform_shm.lib
+            $MSVC_CL /Fe:build/consumer_msvc.exe examples/spm_xp_consumer.c \
+                /Iinclude /link /LIBPATH:build spm_xp_shm.lib
             ;;
     esac
     

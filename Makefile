@@ -12,26 +12,26 @@ LDFLAGS =
 # Platform detection and configuration
 ifeq ($(UNAME_S),Linux)
     PLATFORM = LINUX
-    CFLAGS += -DXP_LINUX
+    CFLAGS += -DSPM_XP_LINUX
     LDFLAGS += -lrt -lpthread
-    LIB_SRC = src/xp_shm_posix.c
-    COMMON_SRC = src/xp_shm_common.c
+    LIB_SRC = src/spm_xp_shm_posix.c
+    COMMON_SRC = src/spm_xp_shm_common.c
     EXE_EXT =
 else
     # Windows (MinGW/Cygwin)
     PLATFORM = WINDOWS
-    CFLAGS += -DXP_WINDOWS
+    CFLAGS += -DSPM_XP_WINDOWS
     LDFLAGS += -lkernel32
-    LIB_SRC = src/xp_shm_windows.c
-    COMMON_SRC = src/xp_shm_common.c
+    LIB_SRC = src/spm_xp_shm_windows.c
+    COMMON_SRC = src/spm_xp_shm_common.c
     EXE_EXT = .exe
     
     # Check for Cygwin
     ifdef CYGWIN
-        CFLAGS += -DXP_CYGWIN -mwin32
+        CFLAGS += -DSPM_XP_CYGWIN -mwin32
         PLATFORM = CYGWIN
     else ifdef MINGW
-        CFLAGS += -DXP_MINGW
+        CFLAGS += -DSPM_XP_MINGW
         PLATFORM = MINGW
     endif
 endif
@@ -40,14 +40,14 @@ endif
 BUILD_DIR = build
 
 # Source files
-LIB_HEADERS = include/xplatform_shm.h
-LIB_OBJS = $(BUILD_DIR)/$(basename $(LIB_SRC)).o $(BUILD_DIR)/xp_shm_common.o
+LIB_HEADERS = include/spm_xp_shm.h
+LIB_OBJS = $(BUILD_DIR)/$(basename $(LIB_SRC)).o $(BUILD_DIR)/spm_xp_shm_common.o
 
 # Targets
-STATIC_LIB = $(BUILD_DIR)/libxplatform_shm.a
-PRODUCER = $(BUILD_DIR)/xp_producer$(EXE_EXT)
-CONSUMER = $(BUILD_DIR)/xp_consumer$(EXE_EXT)
-TEST = $(BUILD_DIR)/xp_test$(EXE_EXT)
+STATIC_LIB = $(BUILD_DIR)/libspm_xp_shm.a
+PRODUCER = $(BUILD_DIR)/spm_xp_producer$(EXE_EXT)
+CONSUMER = $(BUILD_DIR)/spm_xp_consumer$(EXE_EXT)
+TEST = $(BUILD_DIR)/spm_xp_test$(EXE_EXT)
 
 # All targets
 TARGETS = $(STATIC_LIB) $(PRODUCER) $(CONSUMER)
@@ -58,9 +58,9 @@ all: $(BUILD_DIR) $(TARGETS)
 	@echo "Build complete for $(PLATFORM)"
 	@echo "=================="
 	@echo "Binaries in: $(BUILD_DIR)/"
-	@echo "  Producer: xp_producer$(EXE_EXT)"
-	@echo "  Consumer: xp_consumer$(EXE_EXT)"
-	@echo "  Library:  libxplatform_shm.a"
+	@echo "  Producer: spm_xp_producer$(EXE_EXT)"
+	@echo "  Consumer: spm_xp_consumer$(EXE_EXT)"
+	@echo "  Library:  libspm_xp_shm.a"
 
 # Create build directory
 $(BUILD_DIR):
@@ -75,23 +75,23 @@ $(STATIC_LIB): $(LIB_OBJS)
 $(BUILD_DIR)/%.o: %.c $(LIB_HEADERS)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/xp_shm_common.o: $(COMMON_SRC) $(LIB_HEADERS)
+$(BUILD_DIR)/spm_xp_shm_common.o: $(COMMON_SRC) $(LIB_HEADERS)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # Build producer
-$(PRODUCER): examples/xp_producer.c $(STATIC_LIB)
+$(PRODUCER): examples/spm_xp_producer.c $(STATIC_LIB)
 	$(CC) $(CFLAGS) $< $(STATIC_LIB) -o $@ $(LDFLAGS)
 	@echo "Built producer: $@"
 
 # Build consumer
-$(CONSUMER): examples/xp_consumer.c $(STATIC_LIB)
+$(CONSUMER): examples/spm_xp_consumer.c $(STATIC_LIB)
 	$(CC) $(CFLAGS) $< $(STATIC_LIB) -o $@ $(LDFLAGS)
 	@echo "Built consumer: $@"
 
 # Build test program
-test: $(BUILD_DIR) $(BUILD_DIR)/test_xplatform_shm$(EXE_EXT)
+test: $(BUILD_DIR) $(BUILD_DIR)/test_spm_xp_shm$(EXE_EXT)
 
-$(BUILD_DIR)/test_xplatform_shm$(EXE_EXT): tests/test_xplatform_shm.c $(STATIC_LIB)
+$(BUILD_DIR)/test_spm_xp_shm$(EXE_EXT): tests/test_spm_xp_shm.c $(STATIC_LIB)
 	$(CC) $(CFLAGS) $< $(STATIC_LIB) -o $@ $(LDFLAGS)
 	@echo "Built test program: $@"
 
@@ -121,7 +121,7 @@ clean:
 # Install (local)
 install: all
 	@echo "Installing to /usr/local..."
-	sudo cp include/xplatform_shm.h /usr/local/include/
+	sudo cp include/spm_xp_shm.h /usr/local/include/
 	sudo cp $(STATIC_LIB) /usr/local/lib/
 	sudo cp $(PRODUCER) /usr/local/bin/
 	sudo cp $(CONSUMER) /usr/local/bin/
@@ -130,10 +130,10 @@ install: all
 # Uninstall
 uninstall:
 	@echo "Uninstalling from /usr/local..."
-	sudo rm -f /usr/local/include/xplatform_shm.h
-	sudo rm -f /usr/local/lib/libxplatform_shm.a
-	sudo rm -f /usr/local/bin/xp_producer$(EXE_EXT)
-	sudo rm -f /usr/local/bin/xp_consumer$(EXE_EXT)
+	sudo rm -f /usr/local/include/spm_xp_shm.h
+	sudo rm -f /usr/local/lib/libspm_xp_shm.a
+	sudo rm -f /usr/local/bin/spm_xp_producer$(EXE_EXT)
+	sudo rm -f /usr/local/bin/spm_xp_consumer$(EXE_EXT)
 	@echo "Uninstallation complete"
 
 # Build for specific platforms

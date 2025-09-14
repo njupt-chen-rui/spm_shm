@@ -3,17 +3,17 @@
 
 ## 1. 平台实现细节
 
-### 1.1 Windows 实现 (xp_windows.c)
+### 1.1 Windows 实现 (spm_xp_windows.c)
 
 ```c
-// xp_windows.c - Windows 平台实现
+// spm_xp_windows.c - Windows 平台实现
 
-#include "xplatform_shm.h"
+#include "spm_xp_shm.h"
 #include <windows.h>
 #include <stdio.h>
 
 // Windows 共享内存实现
-struct xp_shm_handle {
+struct spm_xp_shm_handle {
     HANDLE file_mapping;
     void* base_address;
     size_t size;
@@ -21,13 +21,13 @@ struct xp_shm_handle {
     bool is_owner;
 };
 
-xp_error_t xp_shm_create(xp_shm_handle_t** handle, 
+spm_xp_error_t spm_xp_shm_create(spm_xp_shm_handle_t** handle, 
                          const char* name, 
                          size_t size, 
                          bool create_new) {
-    *handle = calloc(1, sizeof(struct xp_shm_handle));
+    *handle = calloc(1, sizeof(struct spm_xp_shm_handle));
     if (!*handle) {
-        return XP_ERROR_OUT_OF_MEMORY;
+        return SPM_XP_ERROR_OUT_OF_MEMORY;
     }
     
     // 规范化名称
@@ -56,7 +56,7 @@ xp_error_t xp_shm_create(xp_shm_handle_t** handle,
     
     if (!(*handle)->file_mapping) {
         free(*handle);
-        return XP_ERROR_PLATFORM;
+        return SPM_XP_ERROR_PLATFORM;
     }
     
     DWORD error = GetLastError();
@@ -65,7 +65,7 @@ xp_error_t xp_shm_create(xp_shm_handle_t** handle,
     if (create_new && error == ERROR_ALREADY_EXISTS) {
         CloseHandle((*handle)->file_mapping);
         free(*handle);
-        return XP_ERROR_ALREADY_EXISTS;
+        return SPM_XP_ERROR_ALREADY_EXISTS;
     }
     
     // 映射视图
@@ -78,7 +78,7 @@ xp_error_t xp_shm_create(xp_shm_handle_t** handle,
     if (!(*handle)->base_address) {
         CloseHandle((*handle)->file_mapping);
         free(*handle);
-        return XP_ERROR_PLATFORM;
+        return SPM_XP_ERROR_PLATFORM;
     }
     
     (*handle)->size = size;
@@ -88,22 +88,22 @@ xp_error_t xp_shm_create(xp_shm_handle_t** handle,
         memset((*handle)->base_address, 0, size);
     }
     
-    return XP_SUCCESS;
+    return SPM_XP_SUCCESS;
 }
 
 // Windows 互斥锁实现
-struct xp_mutex {
+struct spm_xp_mutex {
     HANDLE handle;
     char name[256];
     bool is_owner;
 };
 
-xp_error_t xp_mutex_create(xp_mutex_t** mutex, 
+spm_xp_error_t spm_xp_mutex_create(spm_xp_mutex_t** mutex, 
                           const char* name, 
                           bool create_new) {
-    *mutex = calloc(1, sizeof(struct xp_mutex));
+    *mutex = calloc(1, sizeof(struct spm_xp_mutex));
     if (!*mutex) {
-        return XP_ERROR_OUT_OF_MEMORY;
+        return SPM_XP_ERROR_OUT_OF_MEMORY;
     }
     
     char norm_name[256];
@@ -113,7 +113,7 @@ xp_error_t xp_mutex_create(xp_mutex_t** mutex,
     (*mutex)->handle = CreateMutexA(NULL, FALSE, norm_name);
     if (!(*mutex)->handle) {
         free(*mutex);
-        return XP_ERROR_PLATFORM;
+        return SPM_XP_ERROR_PLATFORM;
     }
     
     DWORD error = GetLastError();
@@ -122,33 +122,33 @@ xp_error_t xp_mutex_create(xp_mutex_t** mutex,
     if (create_new && error == ERROR_ALREADY_EXISTS) {
         CloseHandle((*mutex)->handle);
         free(*mutex);
-        return XP_ERROR_ALREADY_EXISTS;
+        return SPM_XP_ERROR_ALREADY_EXISTS;
     }
     
-    return XP_SUCCESS;
+    return SPM_XP_SUCCESS;
 }
 
-xp_error_t xp_mutex_lock(xp_mutex_t* mutex, uint32_t timeout_ms) {
+spm_xp_error_t spm_xp_mutex_lock(spm_xp_mutex_t* mutex, uint32_t timeout_ms) {
     DWORD wait_time = (timeout_ms == UINT32_MAX) ? INFINITE : timeout_ms;
     DWORD result = WaitForSingleObject(mutex->handle, wait_time);
     
     switch (result) {
         case WAIT_OBJECT_0:
-            return XP_SUCCESS;
+            return SPM_XP_SUCCESS;
         case WAIT_TIMEOUT:
-            return XP_ERROR_TIMEOUT;
+            return SPM_XP_ERROR_TIMEOUT;
         default:
-            return XP_ERROR_PLATFORM;
+            return SPM_XP_ERROR_PLATFORM;
     }
 }
 ```
 
-### 1.2 Linux/POSIX 实现 (xp_posix.c)
+### 1.2 Linux/POSIX 实现 (spm_xp_posix.c)
 
 ```c
-// xp_posix.c - Linux/POSIX 平台实现
+// spm_xp_posix.c - Linux/POSIX 平台实现
 
-#include "xplatform_shm.h"
+#include "spm_xp_shm.h"
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -162,7 +162,7 @@ xp_error_t xp_mutex_lock(xp_mutex_t* mutex, uint32_t timeout_ms) {
 #include <time.h>
 
 // POSIX 共享内存实现
-struct xp_shm_handle {
+struct spm_xp_shm_handle {
     int fd;
     void* base_address;
     size_t size;
@@ -170,13 +170,13 @@ struct xp_shm_handle {
     bool is_owner;
 };
 
-xp_error_t xp_shm_create(xp_shm_handle_t** handle, 
+spm_xp_error_t spm_xp_shm_create(spm_xp_shm_handle_t** handle, 
                          const char* name, 
                          size_t size, 
                          bool create_new) {
-    *handle = calloc(1, sizeof(struct xp_shm_handle));
+    *handle = calloc(1, sizeof(struct spm_xp_shm_handle));
     if (!*handle) {
-        return XP_ERROR_OUT_OF_MEMORY;
+        return SPM_XP_ERROR_OUT_OF_MEMORY;
     }
     
     // 规范化名称（POSIX 需要 / 前缀）
@@ -197,10 +197,10 @@ xp_error_t xp_shm_create(xp_shm_handle_t** handle,
     if ((*handle)->fd == -1) {
         if (errno == EEXIST && create_new) {
             free(*handle);
-            return XP_ERROR_ALREADY_EXISTS;
+            return SPM_XP_ERROR_ALREADY_EXISTS;
         }
         free(*handle);
-        return XP_ERROR_PLATFORM;
+        return SPM_XP_ERROR_PLATFORM;
     }
     
     // 获取或设置大小
@@ -214,7 +214,7 @@ xp_error_t xp_shm_create(xp_shm_handle_t** handle,
             close((*handle)->fd);
             shm_unlink(norm_name);
             free(*handle);
-            return XP_ERROR_PLATFORM;
+            return SPM_XP_ERROR_PLATFORM;
         }
         (*handle)->size = size;
         (*handle)->is_owner = true;
@@ -231,7 +231,7 @@ xp_error_t xp_shm_create(xp_shm_handle_t** handle,
             shm_unlink(norm_name);
         }
         free(*handle);
-        return XP_ERROR_PLATFORM;
+        return SPM_XP_ERROR_PLATFORM;
     }
     
     // 如果是新创建的，初始化为零
@@ -239,23 +239,23 @@ xp_error_t xp_shm_create(xp_shm_handle_t** handle,
         memset((*handle)->base_address, 0, (*handle)->size);
     }
     
-    return XP_SUCCESS;
+    return SPM_XP_SUCCESS;
 }
 
 // POSIX 互斥锁实现（使用共享内存中的 pthread_mutex）
-struct xp_mutex {
+struct spm_xp_mutex {
     pthread_mutex_t* mutex;
     int shm_fd;
     char name[256];
     bool is_owner;
 };
 
-xp_error_t xp_mutex_create(xp_mutex_t** mutex, 
+spm_xp_error_t spm_xp_mutex_create(spm_xp_mutex_t** mutex, 
                           const char* name, 
                           bool create_new) {
-    *mutex = calloc(1, sizeof(struct xp_mutex));
+    *mutex = calloc(1, sizeof(struct spm_xp_mutex));
     if (!*mutex) {
-        return XP_ERROR_OUT_OF_MEMORY;
+        return SPM_XP_ERROR_OUT_OF_MEMORY;
     }
     
     char norm_name[256];
@@ -270,10 +270,10 @@ xp_error_t xp_mutex_create(xp_mutex_t** mutex,
     if ((*mutex)->shm_fd == -1) {
         if (errno == EEXIST && create_new) {
             free(*mutex);
-            return XP_ERROR_ALREADY_EXISTS;
+            return SPM_XP_ERROR_ALREADY_EXISTS;
         }
         free(*mutex);
-        return XP_ERROR_PLATFORM;
+        return SPM_XP_ERROR_PLATFORM;
     }
     
     // 设置大小
@@ -281,7 +281,7 @@ xp_error_t xp_mutex_create(xp_mutex_t** mutex,
         close((*mutex)->shm_fd);
         shm_unlink(norm_name);
         free(*mutex);
-        return XP_ERROR_PLATFORM;
+        return SPM_XP_ERROR_PLATFORM;
     }
     
     // 映射互斥锁
@@ -293,7 +293,7 @@ xp_error_t xp_mutex_create(xp_mutex_t** mutex,
         close((*mutex)->shm_fd);
         shm_unlink(norm_name);
         free(*mutex);
-        return XP_ERROR_PLATFORM;
+        return SPM_XP_ERROR_PLATFORM;
     }
     
     // 初始化互斥锁属性（进程间共享）
@@ -309,26 +309,26 @@ xp_error_t xp_mutex_create(xp_mutex_t** mutex,
         (*mutex)->is_owner = true;
     }
     
-    return XP_SUCCESS;
+    return SPM_XP_SUCCESS;
 }
 
-xp_error_t xp_mutex_lock(xp_mutex_t* mutex, uint32_t timeout_ms) {
+spm_xp_error_t spm_xp_mutex_lock(spm_xp_mutex_t* mutex, uint32_t timeout_ms) {
     if (timeout_ms == 0) {
         // 非阻塞
         int ret = pthread_mutex_trylock(mutex->mutex);
-        if (ret == 0) return XP_SUCCESS;
-        if (ret == EBUSY) return XP_ERROR_TIMEOUT;
-        return XP_ERROR_PLATFORM;
+        if (ret == 0) return SPM_XP_SUCCESS;
+        if (ret == EBUSY) return SPM_XP_ERROR_TIMEOUT;
+        return SPM_XP_ERROR_PLATFORM;
     } else if (timeout_ms == UINT32_MAX) {
         // 无限等待
         int ret = pthread_mutex_lock(mutex->mutex);
-        if (ret == 0) return XP_SUCCESS;
+        if (ret == 0) return SPM_XP_SUCCESS;
         if (ret == EOWNERDEAD) {
             // 前一个持有者崩溃了
             pthread_mutex_consistent(mutex->mutex);
-            return XP_SUCCESS;
+            return SPM_XP_SUCCESS;
         }
-        return XP_ERROR_PLATFORM;
+        return SPM_XP_ERROR_PLATFORM;
     } else {
         // 带超时的等待
         struct timespec ts;
@@ -341,13 +341,13 @@ xp_error_t xp_mutex_lock(xp_mutex_t* mutex, uint32_t timeout_ms) {
         }
         
         int ret = pthread_mutex_timedlock(mutex->mutex, &ts);
-        if (ret == 0) return XP_SUCCESS;
-        if (ret == ETIMEDOUT) return XP_ERROR_TIMEOUT;
+        if (ret == 0) return SPM_XP_SUCCESS;
+        if (ret == ETIMEDOUT) return SPM_XP_ERROR_TIMEOUT;
         if (ret == EOWNERDEAD) {
             pthread_mutex_consistent(mutex->mutex);
-            return XP_SUCCESS;
+            return SPM_XP_SUCCESS;
         }
-        return XP_ERROR_PLATFORM;
+        return SPM_XP_ERROR_PLATFORM;
     }
 }
 ```
@@ -359,7 +359,7 @@ xp_error_t xp_mutex_lock(xp_mutex_t* mutex, uint32_t timeout_ms) {
 ```c
 // producer.c - 跨平台生产者
 
-#include "xplatform_shm.h"
+#include "spm_xp_shm.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -387,17 +387,17 @@ int main(int argc, char* argv[]) {
     
     // 平台信息
     const char* platform = 
-        #ifdef XP_WINDOWS
-            #ifdef XP_MINGW
+        #ifdef SPM_XP_WINDOWS
+            #ifdef SPM_XP_MINGW
                 "MinGW"
-            #elif defined(XP_CYGWIN)
+            #elif defined(SPM_XP_CYGWIN)
                 "Cygwin"
             #else
                 "Windows"
             #endif
-        #elif defined(XP_LINUX)
+        #elif defined(SPM_XP_LINUX)
             "Linux"
-        #elif defined(XP_MACOS)
+        #elif defined(SPM_XP_MACOS)
             "macOS"
         #else
             "Unknown"
@@ -406,12 +406,12 @@ int main(int argc, char* argv[]) {
     printf("Producer starting on %s...\n", platform);
     
     // 创建共享内存管理器
-    xp_shm_manager_t* manager;
-    xp_error_t err = xp_shm_manager_create(&manager, "test_channel",
+    spm_xp_shm_manager_t* manager;
+    spm_xp_error_t err = spm_xp_shm_manager_create(&manager, "test_channel",
                                            1024 * 1024, 0);
-    if (err != XP_SUCCESS) {
+    if (err != SPM_XP_SUCCESS) {
         fprintf(stderr, "Failed to create shared memory: %s\n",
-                xp_error_string(err));
+                spm_xp_error_string(err));
         return 1;
     }
     

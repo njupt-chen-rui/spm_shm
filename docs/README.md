@@ -67,22 +67,22 @@ sudo cmake --install .
 
 ```bash
 # Terminal 1 - Start producer
-./build/xp_producer
+./build/spm_xp_producer
 
 # Terminal 2 - Start consumer
-./build/xp_consumer
+./build/spm_xp_consumer
 ```
 
 #### With Options
 
 ```bash
 # Producer sending 100 messages every 100ms
-./build/xp_producer --count 100 --interval 100
+./build/spm_xp_producer --count 100 --interval 100
 
 # Multiple consumers
-./build/xp_consumer &
-./build/xp_consumer &
-./build/xp_consumer
+./build/spm_xp_consumer &
+./build/spm_xp_consumer &
+./build/spm_xp_consumer
 ```
 
 ## API Usage
@@ -90,40 +90,40 @@ sudo cmake --install .
 ### Basic Example
 
 ```c
-#include "xplatform_shm.h"
+#include "spm_xp_shm.h"
 
 // Producer
-xp_shm_handle_t* shm;
-xp_shm_create(&shm, "my_channel", 1024*1024, XP_FLAG_ZERO_INIT);
-xp_shm_write(shm, 1, "Hello World", 12, 1000);
-xp_shm_close(shm);
+spm_xp_shm_handle_t* shm;
+spm_xp_shm_create(&shm, "my_channel", 1024*1024, SPM_XP_FLAG_ZERO_INIT);
+spm_xp_shm_write(shm, 1, "Hello World", 12, 1000);
+spm_xp_shm_close(shm);
 
 // Consumer
-xp_shm_handle_t* shm;
-xp_shm_open(&shm, "my_channel", false);
+spm_xp_shm_handle_t* shm;
+spm_xp_shm_open(&shm, "my_channel", false);
 char buffer[1024];
 size_t size = sizeof(buffer);
 uint32_t type;
-xp_shm_read(shm, &type, buffer, &size, 1000);
-xp_shm_close(shm);
+spm_xp_shm_read(shm, &type, buffer, &size, 1000);
+spm_xp_shm_close(shm);
 ```
 
 ## Project Structure
 
 ```
-xplatform_shm/
+spm_xp_shm/
 ├── src/                    # Source code files
-│   ├── xp_shm_common.c    # Common utility functions
-│   ├── xp_shm_posix.c     # POSIX/Linux implementation
-│   └── xp_shm_windows.c   # Windows implementation
+│   ├── spm_xp_shm_common.c    # Common utility functions
+│   ├── spm_xp_shm_posix.c     # POSIX/Linux implementation
+│   └── spm_xp_shm_windows.c   # Windows implementation
 ├── include/               # Header files
-│   └── xplatform_shm.h    # Main header file
+│   └── spm_xp_shm.h    # Main header file
 ├── tests/                 # Test programs
-│   ├── test_xplatform_shm.c  # Main test program
+│   ├── test_spm_xp_shm.c  # Main test program
 │   └── test_build.c       # Basic build test
 ├── examples/              # Example programs
-│   ├── xp_producer.c      # Producer example
-│   └── xp_consumer.c      # Consumer example
+│   ├── spm_xp_producer.c      # Producer example
+│   └── spm_xp_consumer.c      # Consumer example
 ├── docs/                  # Documentation
 │   ├── README.md          # This file (main documentation)
 │   ├── PROJECT_STATUS.md  # Project status
@@ -167,21 +167,21 @@ xplatform_shm/
 
 ### Compile-time Options
 
-Edit `include/xplatform_shm.h`:
+Edit `include/spm_xp_shm.h`:
 
 ```c
-#define XP_MAX_CONSUMERS    32        // Maximum consumers
-#define XP_DEFAULT_TIMEOUT  1000      // Default timeout (ms)
+#define SPM_XP_MAX_CONSUMERS    32        // Maximum consumers
+#define SPM_XP_DEFAULT_TIMEOUT  1000      // Default timeout (ms)
 ```
 
 ### Runtime Options
 
 ```c
 // Create with specific flags
-xp_shm_create(&shm, "channel", size, 
-    XP_FLAG_CREATE_NEW |     // Fail if exists
-    XP_FLAG_ZERO_INIT |      // Zero initialize
-    XP_FLAG_LARGE_PAGES      // Use large pages
+spm_xp_shm_create(&shm, "channel", size, 
+    SPM_XP_FLAG_CREATE_NEW |     // Fail if exists
+    SPM_XP_FLAG_ZERO_INIT |      // Zero initialize
+    SPM_XP_FLAG_LARGE_PAGES      // Use large pages
 );
 ```
 
@@ -197,7 +197,7 @@ xp_shm_create(&shm, "channel", size,
 **Cygwin Compilation Errors**
 ```bash
 # Add -mwin32 flag
-gcc -mwin32 -DXP_CYGWIN ...
+gcc -mwin32 -DSPM_XP_CYGWIN ...
 ```
 
 ### Linux Issues
@@ -239,7 +239,7 @@ rm /dev/shm/your_channel_name
 ```c
 uint64_t written, read;
 uint32_t usage, consumers;
-xp_shm_get_stats(shm, &written, &read, &usage, &consumers);
+spm_xp_shm_get_stats(shm, &written, &read, &usage, &consumers);
 printf("Buffer usage: %u%%, Active consumers: %u\n", usage, consumers);
 ```
 
@@ -247,14 +247,14 @@ printf("Buffer usage: %u%%, Active consumers: %u\n", usage, consumers);
 
 ```c
 // Pin to CPU core 2
-xp_shm_set_affinity(shm, 2);
+spm_xp_shm_set_affinity(shm, 2);
 ```
 
 ### Memory Flush
 
 ```c
 // Force flush to persistent storage
-xp_shm_flush(shm);
+spm_xp_shm_flush(shm);
 ```
 
 ## Building from Source
@@ -263,8 +263,8 @@ xp_shm_flush(shm);
 
 ```bash
 # Clone repository (if using git)
-git clone https://github.com/yourrepo/xplatform_shm.git
-cd xplatform_shm
+git clone https://github.com/yourrepo/spm_xp_shm.git
+cd spm_xp_shm
 
 # Install dependencies (Linux)
 sudo apt-get install build-essential cmake
@@ -280,7 +280,7 @@ pacman -S mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake
 make test
 
 # Run tests
-./build/xp_test
+./build/spm_xp_test
 
 # Run interop test
 make run-test

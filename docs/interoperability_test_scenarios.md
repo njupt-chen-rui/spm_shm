@@ -44,8 +44,8 @@
 
 # 测试MinGW平台
 echo "Testing MinGW → MinGW communication..."
-gcc -o producer_mingw examples/xp_producer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lkernel32
-gcc -o consumer_mingw examples/xp_consumer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lkernel32
+gcc -o producer_mingw examples/spm_xp_producer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lkernel32
+gcc -o consumer_mingw examples/spm_xp_consumer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lkernel32
 
 ./producer_mingw --channel test_mingw --count 100 --interval 100 &
 PRODUCER_PID=$!
@@ -64,8 +64,8 @@ fi
 
 # 测试Cygwin平台
 echo "Testing Cygwin → Cygwin communication..."
-gcc -o producer_cygwin examples/xp_producer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lpthread
-gcc -o consumer_cygwin examples/xp_consumer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lpthread
+gcc -o producer_cygwin examples/spm_xp_producer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lpthread
+gcc -o consumer_cygwin examples/spm_xp_consumer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lpthread
 
 ./producer_cygwin --channel test_cygwin --count 100 --interval 100 &
 PRODUCER_PID=$!
@@ -84,8 +84,8 @@ fi
 
 # 测试原生Windows平台
 echo "Testing Native Windows → Native Windows communication..."
-cl /Fe:producer_msvc examples/xp_producer.c src/xp_shm_windows.c src/xp_shm_common.c /Iinclude
-cl /Fe:consumer_msvc examples/xp_consumer.c src/xp_shm_windows.c src/xp_shm_common.c /Iinclude
+cl /Fe:producer_msvc examples/spm_xp_producer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c /Iinclude
+cl /Fe:consumer_msvc examples/spm_xp_consumer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c /Iinclude
 
 start /B producer_msvc.exe --channel test_msvc --count 100 --interval 100
 timeout /t 2 /nobreak > nul
@@ -132,11 +132,11 @@ fi
 
 # 编译MinGW生产者
 echo "Compiling MinGW producer..."
-gcc -o producer_mingw examples/xp_producer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lkernel32
+gcc -o producer_mingw examples/spm_xp_producer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lkernel32
 
 # 测试MinGW → Cygwin
 echo "Testing MinGW → Cygwin communication..."
-gcc -o consumer_cygwin examples/xp_consumer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lpthread
+gcc -o consumer_cygwin examples/spm_xp_consumer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lpthread
 
 ./producer_mingw --channel test_mingw_cygwin --count 100 --interval 100 &
 PRODUCER_PID=$!
@@ -155,7 +155,7 @@ fi
 
 # 测试MinGW → 原生Windows
 echo "Testing MinGW → Native Windows communication..."
-cl /Fe:consumer_msvc examples/xp_consumer.c src/xp_shm_windows.c src/xp_shm_common.c /Iinclude
+cl /Fe:consumer_msvc examples/spm_xp_consumer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c /Iinclude
 
 ./producer_mingw --channel test_mingw_msvc --count 100 --interval 100 &
 PRODUCER_PID=$!
@@ -204,11 +204,11 @@ fi
 
 # 编译Cygwin生产者
 echo "Compiling Cygwin producer..."
-gcc -o producer_cygwin examples/xp_producer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lpthread
+gcc -o producer_cygwin examples/spm_xp_producer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lpthread
 
 # 测试Cygwin → MinGW
 echo "Testing Cygwin → MinGW communication..."
-gcc -o consumer_mingw examples/xp_consumer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lkernel32
+gcc -o consumer_mingw examples/spm_xp_consumer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lkernel32
 
 ./producer_cygwin --channel test_cygwin_mingw --count 100 --interval 100 &
 PRODUCER_PID=$!
@@ -227,7 +227,7 @@ fi
 
 # 测试Cygwin → 原生Windows
 echo "Testing Cygwin → Native Windows communication..."
-cl /Fe:consumer_msvc examples/xp_consumer.c src/xp_shm_windows.c src/xp_shm_common.c /Iinclude
+cl /Fe:consumer_msvc examples/spm_xp_consumer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c /Iinclude
 
 ./producer_cygwin --channel test_cygwin_msvc --count 100 --interval 100 &
 PRODUCER_PID=$!
@@ -276,11 +276,11 @@ fi
 
 # 编译MSVC生产者
 echo "Compiling MSVC producer..."
-cl /Fe:producer_msvc examples/xp_producer.c src/xp_shm_windows.c src/xp_shm_common.c /Iinclude
+cl /Fe:producer_msvc examples/spm_xp_producer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c /Iinclude
 
 # 测试原生Windows → MinGW
 echo "Testing Native Windows → MinGW communication..."
-gcc -o consumer_mingw examples/xp_consumer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lkernel32
+gcc -o consumer_mingw examples/spm_xp_consumer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lkernel32
 
 start /B producer_msvc.exe --channel test_msvc_mingw --count 100 --interval 100
 timeout /t 2 /nobreak > nul
@@ -297,7 +297,7 @@ fi
 
 # 测试原生Windows → Cygwin
 echo "Testing Native Windows → Cygwin communication..."
-gcc -o consumer_cygwin examples/xp_consumer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lpthread
+gcc -o consumer_cygwin examples/spm_xp_consumer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lpthread
 
 start /B producer_msvc.exe --channel test_msvc_cygwin --count 100 --interval 100
 timeout /t 2 /nobreak > nul
@@ -345,13 +345,13 @@ fi
 
 # 编译不同平台的消费者
 echo "Compiling consumers..."
-gcc -o consumer_mingw examples/xp_consumer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lkernel32
-gcc -o consumer_cygwin examples/xp_consumer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lpthread
-cl /Fe:consumer_msvc examples/xp_consumer.c src/xp_shm_windows.c src/xp_shm_common.c /Iinclude
+gcc -o consumer_mingw examples/spm_xp_consumer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lkernel32
+gcc -o consumer_cygwin examples/spm_xp_consumer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lpthread
+cl /Fe:consumer_msvc examples/spm_xp_consumer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c /Iinclude
 
 # 测试MinGW生产者 → 多平台消费者
 echo "Testing MinGW producer → multi-platform consumers..."
-gcc -o producer_mingw examples/xp_producer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lkernel32
+gcc -o producer_mingw examples/spm_xp_producer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lkernel32
 
 ./producer_mingw --channel test_multi --count 100 --interval 100 &
 PRODUCER_PID=$!
@@ -433,25 +433,25 @@ test_data_type() {
     # 编译生产者和消费者
     case $producer_platform in
         "mingw")
-            gcc -o producer examples/xp_producer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lkernel32
+            gcc -o producer examples/spm_xp_producer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lkernel32
             ;;
         "cygwin")
-            gcc -o producer examples/xp_producer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lpthread
+            gcc -o producer examples/spm_xp_producer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lpthread
             ;;
         "msvc")
-            cl /Fe:producer examples/xp_producer.c src/xp_shm_windows.c src/xp_shm_common.c /Iinclude
+            cl /Fe:producer examples/spm_xp_producer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c /Iinclude
             ;;
     esac
     
     case $consumer_platform in
         "mingw")
-            gcc -o consumer examples/xp_consumer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lkernel32
+            gcc -o consumer examples/spm_xp_consumer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lkernel32
             ;;
         "cygwin")
-            gcc -o consumer examples/xp_consumer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lpthread
+            gcc -o consumer examples/spm_xp_consumer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lpthread
             ;;
         "msvc")
-            cl /Fe:consumer examples/xp_consumer.c src/xp_shm_windows.c src/xp_shm_common.c /Iinclude
+            cl /Fe:consumer examples/spm_xp_consumer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c /Iinclude
             ;;
     esac
     
@@ -528,25 +528,25 @@ test_error_handling() {
     # 编译生产者和消费者
     case $producer_platform in
         "mingw")
-            gcc -o producer examples/xp_producer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lkernel32
+            gcc -o producer examples/spm_xp_producer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lkernel32
             ;;
         "cygwin")
-            gcc -o producer examples/xp_producer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lpthread
+            gcc -o producer examples/spm_xp_producer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lpthread
             ;;
         "msvc")
-            cl /Fe:producer examples/xp_producer.c src/xp_shm_windows.c src/xp_shm_common.c /Iinclude
+            cl /Fe:producer examples/spm_xp_producer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c /Iinclude
             ;;
     esac
     
     case $consumer_platform in
         "mingw")
-            gcc -o consumer examples/xp_consumer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lkernel32
+            gcc -o consumer examples/spm_xp_consumer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lkernel32
             ;;
         "cygwin")
-            gcc -o consumer examples/xp_consumer.c src/xp_shm_windows.c src/xp_shm_common.c -Iinclude -lpthread
+            gcc -o consumer examples/spm_xp_consumer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c -Iinclude -lpthread
             ;;
         "msvc")
-            cl /Fe:consumer examples/xp_consumer.c src/xp_shm_windows.c src/xp_shm_common.c /Iinclude
+            cl /Fe:consumer examples/spm_xp_consumer.c src/spm_xp_shm_windows.c src/spm_xp_shm_common.c /Iinclude
             ;;
     esac
     

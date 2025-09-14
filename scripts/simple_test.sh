@@ -26,7 +26,7 @@ mkdir -p output
 
 # Compile test program
 echo "Compiling test program..."
-$CC -o output/test_build tests/test_build.c src/xp_shm_common.c -Iinclude -Wall 2>&1
+$CC -o output/test_build tests/test_build.c src/spm_xp_shm_common.c -Iinclude -Wall 2>&1
 
 if [ $? -eq 0 ]; then
     echo "✓ Compilation successful!"

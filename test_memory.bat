@@ -14,7 +14,7 @@ cmake --build . --config Release
 
 echo.
 echo Running memory manager unit tests...
-Release\xp_test_memory.exe
+Release\spm_xp_test_memory.exe
 
 echo.
 echo Running memory read/write example...

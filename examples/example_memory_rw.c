@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include "xp_memory_manager.h"
+#include "spm_xp_memory_manager.h"
 
 #define SHM_NAME "example_memory_rw"
 #define INITIAL_SIZE (1024 * 1024)  /* 1MB */
@@ -50,7 +50,7 @@ static void print_data(const example_data_t* data) {
 }
 
 /* 写入测试数据 */
-static int write_test_data(xp_memory_manager_t* manager, int count) {
+static int write_test_data(spm_xp_memory_manager_t* manager, int count) {
     printf("Writing %d test data entries...\n", count);
     
     for (int i = 0; i < count; i++) {
@@ -60,10 +60,10 @@ static int write_test_data(xp_memory_manager_t* manager, int count) {
         /* 分配内存块 */
         void* ptr = NULL;
         uint32_t block_id = 0;
-        xp_error_t err = xp_memory_allocate(manager, sizeof(example_data_t), 
+        spm_xp_error_t err = spm_xp_memory_allocate(manager, sizeof(example_data_t), 
                                         &ptr, &block_id);
         
-        if (err != XP_SUCCESS) {
+        if (err != SPM_XP_SUCCESS) {
             printf("Failed to allocate memory for entry %d: %d\n", i, err);
             return -1;
         }
@@ -72,10 +72,10 @@ static int write_test_data(xp_memory_manager_t* manager, int count) {
         memcpy(ptr, &data, sizeof(example_data_t));
         
         /* 锁定内存块以防止并发修改 */
-        err = xp_memory_lock(manager, block_id);
-        if (err == XP_SUCCESS) {
+        err = spm_xp_memory_lock(manager, block_id);
+        if (err == SPM_XP_SUCCESS) {
             printf("  ✓ Written entry %d (block ID: %u)\n", i + 1, block_id);
-            xp_memory_unlock(manager, block_id);
+            spm_xp_memory_unlock(manager, block_id);
         } else {
             printf("  ✗ Failed to lock block %u: %d\n", block_id, err);
         }
@@ -85,15 +85,15 @@ static int write_test_data(xp_memory_manager_t* manager, int count) {
 }
 
 /* 列出所有数据块 */
-static int list_all_data(xp_memory_manager_t* manager) {
+static int list_all_data(spm_xp_memory_manager_t* manager) {
     printf("Listing all data blocks:\n");
     
     size_t total_size, used_size;
     uint32_t block_count, free_count;
     
-    xp_error_t err = xp_memory_get_stats(manager, &total_size, &used_size, 
+    spm_xp_error_t err = spm_xp_memory_get_stats(manager, &total_size, &used_size, 
                                        &block_count, &free_count);
-    if (err != XP_SUCCESS) {
+    if (err != SPM_XP_SUCCESS) {
         printf("Failed to get memory stats: %d\n", err);
         return -1;
     }
@@ -108,14 +108,14 @@ static int list_all_data(xp_memory_manager_t* manager) {
 }
 
 /* 读取特定数据 */
-static int read_specific_data(xp_memory_manager_t* manager, uint32_t block_id) {
+static int read_specific_data(spm_xp_memory_manager_t* manager, uint32_t block_id) {
     printf("Reading data from block ID: %u\n", block_id);
     
     void* ptr = NULL;
     size_t size = 0;
     
-    xp_error_t err = xp_memory_get_ptr(manager, block_id, &ptr, &size);
-    if (err != XP_SUCCESS) {
+    spm_xp_error_t err = spm_xp_memory_get_ptr(manager, block_id, &ptr, &size);
+    if (err != SPM_XP_SUCCESS) {
         printf("Failed to get pointer for block %u: %d\n", block_id, err);
         return -1;
     }
@@ -133,7 +133,7 @@ static int read_specific_data(xp_memory_manager_t* manager, uint32_t block_id) {
 }
 
 /* 清除所有数据 */
-static int clear_all_data(xp_memory_manager_t* manager) {
+static int clear_all_data(spm_xp_memory_manager_t* manager) {
     printf("Clearing all data blocks...\n");
     
     /* 在实际实现中，这里应该遍历所有块并释放它们 */
@@ -179,11 +179,11 @@ int main(int argc, char* argv[]) {
     srand((unsigned int)time(NULL));
     
     /* 创建内存管理器 */
-    xp_memory_manager_t* manager = NULL;
-    xp_error_t err = xp_memory_manager_create(&manager, SHM_NAME, 
+    spm_xp_memory_manager_t* manager = NULL;
+    spm_xp_error_t err = spm_xp_memory_manager_create(&manager, SHM_NAME, 
                                             INITIAL_SIZE, MAX_SIZE, 0);
     
-    if (err != XP_SUCCESS) {
+    if (err != SPM_XP_SUCCESS) {
         printf("Failed to create memory manager: %d\n", err);
         return 1;
     }
@@ -232,7 +232,7 @@ int main(int argc, char* argv[]) {
     }
     
     /* 清理 */
-    xp_memory_manager_destroy(manager);
+    spm_xp_memory_manager_destroy(manager);
     printf("Memory manager destroyed\n");
     
     return 0;

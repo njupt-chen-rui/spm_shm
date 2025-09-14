@@ -3,7 +3,7 @@
 
 CC = gcc
 CFLAGS = -Wall -Wextra -std=c99 -I./include -g
-LDFLAGS = -L./build -lxplatform_shm
+LDFLAGS = -L./build -lspm_xp_shm
 
 # Source directories
 SRC_DIR = src
@@ -12,7 +12,7 @@ EXAMPLE_DIR = examples
 BUILD_DIR = build
 
 # Test executables
-TEST_MEMORY = $(BUILD_DIR)/xp_test_memory
+TEST_MEMORY = $(BUILD_DIR)/spm_xp_test_memory
 EXAMPLE_MEMORY_RW = $(BUILD_DIR)/example_memory_rw
 
 # Default target
@@ -44,7 +44,7 @@ example: $(EXAMPLE_MEMORY_RW)
 
 # Clean up
 clean:
-	rm -f $(BUILD_DIR)/xp_test_memory $(BUILD_DIR)/example_memory_rw
+	rm -f $(BUILD_DIR)/spm_xp_test_memory $(BUILD_DIR)/example_memory_rw
 
 # Help
 help:

@@ -366,7 +366,7 @@ if __name__ == "__main__":
 ```c
 // test_unit.c - 单元测试
 
-#include "xplatform_shm.h"
+#include "spm_xp_shm.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -381,55 +381,55 @@ if __name__ == "__main__":
 
 // 测试共享内存创建
 TEST(shm_create) {
-    xp_shm_handle_t* shm = NULL;
-    xp_error_t err;
+    spm_xp_shm_handle_t* shm = NULL;
+    spm_xp_error_t err;
     
     // 测试正常创建
-    err = xp_shm_create(&shm, "test_shm", 1024, true);
-    assert(err == XP_SUCCESS);
+    err = spm_xp_shm_create(&shm, "test_shm", 1024, true);
+    assert(err == SPM_XP_SUCCESS);
     assert(shm != NULL);
-    assert(xp_shm_get_size(shm) == 1024);
+    assert(spm_xp_shm_get_size(shm) == 1024);
     
-    void* addr = xp_shm_get_address(shm);
+    void* addr = spm_xp_shm_get_address(shm);
     assert(addr != NULL);
     
     // 写入测试数据
     strcpy((char*)addr, "Hello, World!");
     
-    xp_shm_close(shm);
-    xp_shm_unlink("test_shm");
+    spm_xp_shm_close(shm);
+    spm_xp_shm_unlink("test_shm");
 }
 
 // 测试共享内存打开
 TEST(shm_open) {
-    xp_shm_handle_t* shm1 = NULL;
-    xp_shm_handle_t* shm2 = NULL;
-    xp_error_t err;
+    spm_xp_shm_handle_t* shm1 = NULL;
+    spm_xp_shm_handle_t* shm2 = NULL;
+    spm_xp_error_t err;
     
     // 创建共享内存
-    err = xp_shm_create(&shm1, "test_open", 1024, true);
-    assert(err == XP_SUCCESS);
+    err = spm_xp_shm_create(&shm1, "test_open", 1024, true);
+    assert(err == SPM_XP_SUCCESS);
     
     // 写入数据
-    void* addr1 = xp_shm_get_address(shm1);
+    void* addr1 = spm_xp_shm_get_address(shm1);
     strcpy((char*)addr1, "Shared Data");
     
     // 从另一个句柄打开
-    err = xp_shm_open(&shm2, "test_open");
-    assert(err == XP_SUCCESS);
+    err = spm_xp_shm_open(&shm2, "test_open");
+    assert(err == SPM_XP_SUCCESS);
     
     // 验证数据
-    void* addr2 = xp_shm_get_address(shm2);
+    void* addr2 = spm_xp_shm_get_address(shm2);
     assert(strcmp((char*)addr2, "Shared Data") == 0);
     
-    xp_shm_close(shm1);
-    xp_shm_close(shm2);
-    xp_shm_unlink("test_open");
+    spm_xp_shm_close(shm1);
+    spm_xp_shm_close(shm2);
+    spm_xp_shm_unlink("test_open");
 }
 
 // 测试互斥锁
 TEST(mutex_basic) {
-    xp_mutex_t* mutex = NULL;
-    xp_error_t err;
+    spm_xp_mutex_t* mutex = NULL;
+    spm_xp_error_t err;
     
     

@@ -77,7 +77,7 @@ make -j$(nproc)
 
 运行测试：
 ```bash
-./xp_test_memory
+./spm_xp_test_memory
 ```
 
 ## 读写示例程序
@@ -142,9 +142,9 @@ typedef struct {
 } example_data_t;
 ```
 
-### 内存块结构 (`xp_memory_block_t`)
+### 内存块结构 (`spm_xp_memory_block_t`)
 ```c
-typedef struct xp_memory_block {
+typedef struct spm_xp_memory_block {
     uint32_t magic;        // 魔数验证
     uint32_t flags;        // 标志位
     uint64_t size;         // 块大小
@@ -152,7 +152,7 @@ typedef struct xp_memory_block {
     uint64_t write_pos;    // 写入位置
     uint64_t read_pos;     // 读取位置
     uint32_t ref_count;    // 引用计数
-} xp_memory_block_t;
+} spm_xp_memory_block_t;
 ```
 
 ## 错误处理

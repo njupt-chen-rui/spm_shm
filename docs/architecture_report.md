@@ -44,8 +44,8 @@ typedef struct {
     /* 消费者追踪 */
     uint32_t max_consumers;           /* 最大消费者数量 */
     volatile uint32_t active_consumers;  /* 活跃消费者数量 */
-    volatile uint64_t consumer_positions[XP_MAX_CONSUMERS];  /* 每个消费者的读取位置 */
-    volatile uint32_t consumer_ids[XP_MAX_CONSUMERS];        /* 消费者ID */
+    volatile uint64_t consumer_positions[SPM_XP_MAX_CONSUMERS];  /* 每个消费者的读取位置 */
+    volatile uint32_t consumer_ids[SPM_XP_MAX_CONSUMERS];        /* 消费者ID */
     
     /* 统计信息 */
     volatile uint64_t total_writes;   /* 总写入次数 */
@@ -60,7 +60,7 @@ typedef struct {
     
     /* 保留空间 */
     uint8_t reserved[128];
-} xp_shm_header_t;
+} spm_xp_shm_header_t;
 ```
 
 #### 2.2.2 消息结构
@@ -74,7 +74,7 @@ typedef struct {
     uint32_t checksum;                /* CRC32校验和 */
     uint32_t flags;                   /* 消息标志 */
     uint8_t data[];                   /* 实际数据 */
-} xp_message_t;
+} spm_xp_message_t;
 ```
 
 ### 2.3 平台实现
@@ -207,24 +207,24 @@ POSIX 平台使用以下 API：
 ```c
 /* 数据类型枚举 */
 typedef enum {
-    XP_DT_NULL = 0,
-    XP_DT_BOOL,
-    XP_DT_INT8,
-    XP_DT_INT16,
-    XP_DT_INT32,
-    XP_DT_INT64,
-    XP_DT_UINT8,
-    XP_DT_UINT16,
-    XP_DT_UINT32,
-    XP_DT_UINT64,
-    XP_DT_FLOAT,
-    XP_DT_DOUBLE,
-    XP_DT_STRING,
-    XP_DT_BINARY,
-    XP_DT_ARRAY,
-    XP_DT_OBJECT,
-    XP_DT_MAP
-} xp_data_type_t;
+    SPM_XP_DT_NULL = 0,
+    SPM_XP_DT_BOOL,
+    SPM_XP_DT_INT8,
+    SPM_XP_DT_INT16,
+    SPM_XP_DT_INT32,
+    SPM_XP_DT_INT64,
+    SPM_XP_DT_UINT8,
+    SPM_XP_DT_UINT16,
+    SPM_XP_DT_UINT32,
+    SPM_XP_DT_UINT64,
+    SPM_XP_DT_FLOAT,
+    SPM_XP_DT_DOUBLE,
+    SPM_XP_DT_STRING,
+    SPM_XP_DT_BINARY,
+    SPM_XP_DT_ARRAY,
+    SPM_XP_DT_OBJECT,
+    SPM_XP_DT_MAP
+} spm_xp_data_type_t;
 
 /* 序列化头部 */
 typedef struct {
@@ -235,8 +235,8 @@ typedef struct {
     uint64_t timestamp;       /* 时间戳 */
     uint32_t data_size;       /* 数据大小 */
     uint32_t header_size;     /* 头部大小 */
-    xp_data_type_t root_type; /* 根数据类型 */
-} xp_serialized_header_t;
+    spm_xp_data_type_t root_type; /* 根数据类型 */
+} spm_xp_serialized_header_t;
 ```
 
 #### 4.3.2 内存管理系统
@@ -245,7 +245,7 @@ typedef struct {
 
 ```c
 /* 内存块头部 */
-typedef struct xp_memory_block {
+typedef struct spm_xp_memory_block {
     uint32_t magic;              /* 魔数 */
     uint32_t flags;              /* 标志位 */
     uint64_t size;               /* 块大小 */
@@ -254,19 +254,19 @@ typedef struct xp_memory_block {
     volatile uint64_t read_pos;  /* 读取位置 */
     uint32_t ref_count;          /* 引用计数 */
     uint32_t padding;            /* 填充 */
-} xp_memory_block_t;
+} spm_xp_memory_block_t;
 
 /* 内存管理器 */
-typedef struct xp_memory_manager {
-    xp_shm_handle_t* shm;        /* 共享内存句柄 */
-    xp_memory_block_t* blocks;   /* 内存块数组 */
+typedef struct spm_xp_memory_manager {
+    spm_xp_shm_handle_t* shm;        /* 共享内存句柄 */
+    spm_xp_memory_block_t* blocks;   /* 内存块数组 */
     uint32_t block_count;        /* 块数量 */
     uint32_t max_blocks;         /* 最大块数量 */
     size_t initial_size;         /* 初始大小 */
     size_t max_size;             /* 最大大小 */
     size_t growth_factor;       /* 增长因子 */
-    xp_mutex_t* mutex;           /* 互斥锁 */
-} xp_memory_manager_t;
+    spm_xp_mutex_t* mutex;           /* 互斥锁 */
+} spm_xp_memory_manager_t;
 ```
 
 #### 4.3.3 数据结构管理系统
@@ -275,41 +275,41 @@ typedef struct xp_memory_manager {
 
 ```c
 /* 动态数组 */
-typedef struct xp_array {
+typedef struct spm_xp_array {
     uint32_t id;                 /* 数组ID */
     char* name;                  /* 数组名称 */
-    xp_data_type_t element_type; /* 元素类型 */
+    spm_xp_data_type_t element_type; /* 元素类型 */
     void* elements;             /* 元素数组 */
     uint32_t element_count;      /* 元素数量 */
     uint32_t capacity;          /* 数组容量 */
-} xp_array_t;
+} spm_xp_array_t;
 
 /* 键值对 */
-typedef struct xp_kv_pair {
+typedef struct spm_xp_kv_pair {
     void* key;                   /* 键 */
     size_t key_size;            /* 键大小 */
     void* value;                /* 值 */
     size_t value_size;          /* 值大小 */
-} xp_kv_pair_t;
+} spm_xp_kv_pair_t;
 
 /* 键值对集合 */
-typedef struct xp_map {
+typedef struct spm_xp_map {
     uint32_t id;                 /* 映射ID */
     char* name;                  /* 映射名称 */
-    xp_kv_pair_t* pairs;        /* 键值对数组 */
+    spm_xp_kv_pair_t* pairs;        /* 键值对数组 */
     uint32_t pair_count;        /* 键值对数量 */
     uint32_t capacity;          /* 映射容量 */
-} xp_map_t;
+} spm_xp_map_t;
 
 /* 嵌套结构体 */
-typedef struct xp_nested_object {
+typedef struct spm_xp_nested_object {
     uint32_t id;                 /* 对象ID */
     char* type_name;             /* 类型名称 */
     void* data;                 /* 对象数据 */
     size_t data_size;           /* 数据大小 */
-    xp_nested_object_t* fields; /* 字段数组 */
+    spm_xp_nested_object_t* fields; /* 字段数组 */
     uint32_t field_count;       /* 字段数量 */
-} xp_nested_object_t;
+} spm_xp_nested_object_t;
 ```
 
 #### 4.3.4 同步管理系统
@@ -318,27 +318,27 @@ typedef struct xp_nested_object {
 
 ```c
 /* 读写锁 */
-typedef struct xp_rwlock {
-    xp_mutex_t* mutex;           /* 互斥锁 */
-    xp_semaphore_t* read_sem;     /* 读信号量 */
-    xp_semaphore_t* write_sem;    /* 写信号量 */
+typedef struct spm_xp_rwlock {
+    spm_xp_mutex_t* mutex;           /* 互斥锁 */
+    spm_xp_semaphore_t* read_sem;     /* 读信号量 */
+    spm_xp_semaphore_t* write_sem;    /* 写信号量 */
     volatile uint32_t readers;    /* 读者数量 */
     volatile uint32_t writers;    /* 写者数量 */
     volatile uint32_t waiting_writers; /* 等待的写者数量 */
-} xp_rwlock_t;
+} spm_xp_rwlock_t;
 
 /* 事务管理器 */
-typedef struct xp_transaction {
+typedef struct spm_xp_transaction {
     uint64_t id;                 /* 事务ID */
     uint32_t type;               /* 事务类型 */
     uint64_t start_time;        /* 开始时间 */
     uint64_t timeout;            /* 超时时间 */
     uint32_t* blocks;            /* 涉及的内存块 */
     uint32_t block_count;        /* 内存块数量 */
-    xp_rwlock_t* locks;          /* 持有的锁 */
+    spm_xp_rwlock_t* locks;          /* 持有的锁 */
     uint32_t lock_count;        /* 锁数量 */
     volatile uint32_t status;    /* 事务状态 */
-} xp_transaction_t;
+} spm_xp_transaction_t;
 ```
 
 #### 4.3.5 版本控制系统
@@ -347,32 +347,32 @@ typedef struct xp_transaction {
 
 ```c
 /* 版本信息 */
-typedef struct xp_version {
+typedef struct spm_xp_version {
     uint8_t major;               /* 主版本号 */
     uint8_t minor;               /* 次版本号 */
     uint8_t patch;               /* 补丁版本号 */
     uint8_t reserved;            /* 保留 */
-} xp_version_t;
+} spm_xp_version_t;
 
 /* 类型描述符 */
-typedef struct xp_type_descriptor {
+typedef struct spm_xp_type_descriptor {
     char* name;                  /* 类型名称 */
-    xp_version_t version;        /* 类型版本 */
+    spm_xp_version_t version;        /* 类型版本 */
     uint32_t size;               /* 类型大小 */
     uint32_t field_count;        /* 字段数量 */
-    xp_field_descriptor_t* fields; /* 字段描述符数组 */
-    xp_type_migration_t* migrations; /* 迁移函数数组 */
+    spm_xp_field_descriptor_t* fields; /* 字段描述符数组 */
+    spm_xp_type_migration_t* migrations; /* 迁移函数数组 */
     uint32_t migration_count;    /* 迁移函数数量 */
-} xp_type_descriptor_t;
+} spm_xp_type_descriptor_t;
 
 /* 字段描述符 */
-typedef struct xp_field_descriptor {
+typedef struct spm_xp_field_descriptor {
     char* name;                  /* 字段名称 */
-    xp_data_type_t type;         /* 字段类型 */
+    spm_xp_data_type_t type;         /* 字段类型 */
     uint32_t offset;             /* 字段偏移 */
     uint32_t size;               /* 字段大小 */
     uint32_t flags;              /* 字段标志 */
-} xp_field_descriptor_t;
+} spm_xp_field_descriptor_t;
 ```
 
 ## 5. 实施计划

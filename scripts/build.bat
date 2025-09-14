@@ -74,7 +74,7 @@ if not exist "build" mkdir build
 REM Build based on compiler type
 if "%COMPILER%"=="cl" (
     echo Building with MSVC...
-    cl /Iinclude /Fe:build\test_build.exe tests\test_build.c src\xp_shm_common.c /link /SUBSYSTEM:CONSOLE
+    cl /Iinclude /Fe:build\test_build.exe tests\test_build.c src\spm_xp_shm_common.c /link /SUBSYSTEM:CONSOLE
     if %ERRORLEVEL% NEQ 0 (
         echo Build failed!
         pause
@@ -82,7 +82,7 @@ if "%COMPILER%"=="cl" (
     )
 ) else (
     echo Building with GCC...
-    %COMPILER% -o build/test_build.exe tests/test_build.c src/xp_shm_common.c -Iinclude -Wall -Wextra
+    %COMPILER% -o build/test_build.exe tests/test_build.c src/spm_xp_shm_common.c -Iinclude -Wall -Wextra
     if %ERRORLEVEL% NEQ 0 (
         echo Build failed!
         pause

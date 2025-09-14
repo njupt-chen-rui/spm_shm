@@ -13,36 +13,36 @@
 - **同步机制**：设计了互斥锁、信号量和事件系统
 
 ### 2. 核心实现 ✅
-- **API 头文件** (`xplatform_shm.h`)：
+- **API 头文件** (`spm_xp_shm.h`)：
   - 完整的接口定义
   - 平台检测宏
   - 错误码定义
   - 数据结构声明
 
-- **通用工具函数** (`xp_shm_common.c`)：
+- **通用工具函数** (`spm_xp_shm_common.c`)：
   - CRC32 校验和计算
   - 时间戳获取
   - 错误字符串转换
   - 跨平台睡眠函数
 
-- **Windows 后端** (`xp_shm_windows.c`)：
+- **Windows 后端** (`spm_xp_shm_windows.c`)：
   - 使用 CreateFileMapping/MapViewOfFile
   - 支持 Global\ 命名空间
   - 实现了基本的创建/打开/关闭功能
   - 部分实现了同步原语
 
-- **POSIX 后端** (`xp_shm_posix.c`)：
+- **POSIX 后端** (`spm_xp_shm_posix.c`)：
   - 使用 shm_open/mmap
   - POSIX 兼容实现
   - 基本框架已建立
 
 ### 3. 示例程序 ✅
-- **生产者程序** (`xp_producer.c`)：
+- **生产者程序** (`spm_xp_producer.c`)：
   - 命令行参数支持
   - 性能统计
   - 批量消息发送
 
-- **消费者程序** (`xp_consumer.c`)：
+- **消费者程序** (`spm_xp_consumer.c`)：
   - SPMC 模式支持
   - 消息验证
   - 统计信息显示
@@ -74,7 +74,7 @@
    - 验证工具函数
    - 检查编译环境
 
-2. **通用工具模块** (`xp_shm_common.c`)：
+2. **通用工具模块** (`spm_xp_shm_common.c`)：
    - 所有平台无关的功能
    - CRC32、时间戳等工具
 

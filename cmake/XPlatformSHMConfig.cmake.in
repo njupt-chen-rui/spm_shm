@@ -17,12 +17,12 @@ get_filename_component(XPLATFORM_SHM_CMAKE_DIR "${CMAKE_CURRENT_LIST_FILE}" PATH
 set(XPLATFORM_SHM_INCLUDE_DIRS "${XPLATFORM_SHM_CMAKE_DIR}/../../../include")
 
 # Our library dependencies (contains definitions for IMPORTED targets)
-if(NOT TARGET xplatform_shm AND NOT XPlatformSHM_BINARY_DIR)
+if(NOT TARGET spm_xp_shm AND NOT XPlatformSHM_BINARY_DIR)
   include("${XPLATFORM_SHM_CMAKE_DIR}/XPlatformSHMTargets.cmake")
 endif()
 
 # These are IMPORTED targets created by XPlatformSHMTargets.cmake
-set(XPLATFORM_SHM_LIBRARIES xplatform_shm)
+set(XPLATFORM_SHM_LIBRARIES spm_xp_shm)
 
 # Check required components
 set(XPLATFORM_SHM_FOUND TRUE)
