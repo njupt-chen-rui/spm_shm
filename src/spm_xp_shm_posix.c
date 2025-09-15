@@ -6,6 +6,10 @@
 
 #if defined(SPM_XP_LINUX)
 
+/* Feature test macros must come first */
+#define _POSIX_C_SOURCE 200112L
+#define _GNU_SOURCE
+
 #include "spm_xp_shm.h"
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -20,6 +24,7 @@
 #include <time.h>
 #include <sys/time.h>
 #include <inttypes.h>
+#include <unistd.h>  /* for ftruncate */
 
 /* Internal structures */
 struct spm_xp_shm_handle {
@@ -82,17 +87,27 @@ extern uint32_t spm_xp_crc32(const void* data, size_t length);
 
 /* Shared memory implementation */
 spm_xp_error_t spm_xp_shm_create(spm_xp_shm_handle_t** handle, const char* name, size_t size, uint32_t flags) {
+    printf("DEBUG POSIX: spm_xp_shm_create called\n");
+    printf("  handle pointer: %p\n", (void*)handle);
+    printf("  name: %s\n", name ? name : "NULL");
+    printf("  size: %zu\n", size);
+    printf("  flags: %u\n", flags);
+    
     if (!handle || !name || size == 0) {
+        printf("ERROR POSIX: Invalid parameters\n");
         return SPM_XP_ERROR_INVALID_PARAM;
     }
     
     *handle = calloc(1, sizeof(struct spm_xp_shm_handle));
+    printf("DEBUG POSIX: calloc returned handle: %p\n", (void*)*handle);
     if (!*handle) {
+        printf("ERROR POSIX: Out of memory\n");
         return SPM_XP_ERROR_OUT_OF_MEMORY;
     }
     
     spm_xp_shm_handle_t* h = *handle;
-    h->total_size = size + sizeof(spm_xp_shm_header_t);
+    /* CRITICAL FIX: Reserve space for mutex in shared memory */
+    h->total_size = size + sizeof(spm_xp_shm_header_t) + sizeof(pthread_mutex_t);
     h->is_producer = true;
     
     /* Normalize name */
@@ -136,6 +151,7 @@ spm_xp_error_t spm_xp_shm_create(spm_xp_shm_handle_t** handle, const char* name,
                           MAP_SHARED, h->fd, 0);
     
     if (h->base_address == MAP_FAILED) {
+        printf("ERROR: mmap failed! errno = %d (%s)\n", errno, strerror(errno));
         close(h->fd);
         if (h->is_owner) {
             shm_unlink(h->name);
@@ -145,8 +161,14 @@ spm_xp_error_t spm_xp_shm_create(spm_xp_shm_handle_t** handle, const char* name,
         return SPM_XP_ERROR_PLATFORM;
     }
     
+    printf("DEBUG: POSIX shared memory mapped successfully at %p, size=%zu\n",
+           h->base_address, h->total_size);
+    
     h->header = (spm_xp_shm_header_t*)h->base_address;
     h->data_area = (uint8_t*)h->base_address + sizeof(spm_xp_shm_header_t);
+    
+    printf("DEBUG: POSIX header=%p, data_area=%p, header_size=%zu\n",
+           (void*)h->header, (void*)h->data_area, sizeof(spm_xp_shm_header_t));
     
     /* Initialize header if we created it */
     if (h->is_owner) {
@@ -172,6 +194,117 @@ spm_xp_error_t spm_xp_shm_create(spm_xp_shm_handle_t** handle, const char* name,
         h->header->last_write_time = h->header->created_time;
         h->header->last_read_time = h->header->created_time;
     }
+    
+    /* Initialize synchronization objects - CRITICAL FIX */
+    char data_sem_name[SPM_XP_MAX_NAME_LEN];
+    char space_sem_name[SPM_XP_MAX_NAME_LEN];
+    
+    normalize_name(name, data_sem_name, sizeof(data_sem_name), "_data");
+    normalize_name(name, space_sem_name, sizeof(space_sem_name), "_space");
+    
+    printf("DEBUG POSIX: Creating semaphores in spm_xp_shm_create\n");
+    printf("  data_sem_name: %s\n", data_sem_name);
+    printf("  space_sem_name: %s\n", space_sem_name);
+    
+    /* Create data semaphore with initial value 0 */
+    printf("DEBUG PRODUCER: Creating data semaphore\n");
+    printf("  data_sem_name: %s\n", data_sem_name);
+    printf("  flags: O_CREAT | O_EXCL, mode: 0666, initial_value: 0\n");
+    
+    h->data_sem = sem_open(data_sem_name, O_CREAT | O_EXCL, 0666, 0);
+    printf("  data_sem create result: %p\n", (void*)h->data_sem);
+    if (h->data_sem == SEM_FAILED) {
+        printf("ERROR PRODUCER: Failed to create data semaphore: %s\n", strerror(errno));
+        munmap(h->base_address, h->total_size);
+        close(h->fd);
+        if (h->is_owner) {
+            shm_unlink(h->name);
+        }
+        free(h);
+        *handle = NULL;
+        return SPM_XP_ERROR_PLATFORM;
+    }
+    printf("DEBUG PRODUCER: data_sem created successfully: %p\n", (void*)h->data_sem);
+    
+    /* Create space semaphore with initial value 1 */
+    printf("DEBUG PRODUCER: Creating space semaphore\n");
+    printf("  space_sem_name: %s\n", space_sem_name);
+    printf("  flags: O_CREAT | O_EXCL, mode: 0666, initial_value: 1\n");
+    
+    h->space_sem = sem_open(space_sem_name, O_CREAT | O_EXCL, 0666, 1);
+    printf("  space_sem create result: %p\n", (void*)h->space_sem);
+    if (h->space_sem == SEM_FAILED) {
+        printf("ERROR PRODUCER: Failed to create space semaphore: %s\n", strerror(errno));
+        sem_close(h->data_sem);
+        sem_unlink(data_sem_name);
+        munmap(h->base_address, h->total_size);
+        close(h->fd);
+        if (h->is_owner) {
+            shm_unlink(h->name);
+        }
+        free(h);
+        *handle = NULL;
+        return SPM_XP_ERROR_PLATFORM;
+    }
+    printf("DEBUG PRODUCER: space_sem created successfully: %p\n", (void*)h->space_sem);
+    
+    /* Initialize mutex in shared memory */
+    size_t mutex_offset = sizeof(spm_xp_shm_header_t) + size;
+    
+    printf("DEBUG POSIX: mutex_offset calculation in create\n");
+    printf("  header_size = %zu\n", sizeof(spm_xp_shm_header_t));
+    printf("  data_size = %zu\n", size);
+    printf("  total_size = %zu\n", h->total_size);
+    printf("  mutex_offset = %zu\n", mutex_offset);
+    
+    /* Check if mutex fits in shared memory */
+    if (mutex_offset + sizeof(pthread_mutex_t) > h->total_size) {
+        printf("ERROR POSIX: Not enough space for mutex in shared memory!\n");
+        printf("  mutex_offset + sizeof(pthread_mutex_t) = %zu\n", mutex_offset + sizeof(pthread_mutex_t));
+        printf("  total_size = %zu\n", h->total_size);
+        sem_close(h->data_sem);
+        sem_close(h->space_sem);
+        sem_unlink(data_sem_name);
+        sem_unlink(space_sem_name);
+        munmap(h->base_address, h->total_size);
+        close(h->fd);
+        if (h->is_owner) {
+            shm_unlink(h->name);
+        }
+        free(h);
+        *handle = NULL;
+        return SPM_XP_ERROR_PLATFORM;
+    }
+    
+    h->mutex = (pthread_mutex_t*)((uint8_t*)h->base_address + mutex_offset);
+    printf("DEBUG POSIX: mutex pointer = %p\n", (void*)h->mutex);
+    
+    /* Initialize mutex */
+    pthread_mutexattr_t mutex_attr;
+    pthread_mutexattr_init(&mutex_attr);
+    pthread_mutexattr_setpshared(&mutex_attr, PTHREAD_PROCESS_SHARED);
+    
+    int init_result = pthread_mutex_init(h->mutex, &mutex_attr);
+    printf("DEBUG POSIX: pthread_mutex_init result = %d\n", init_result);
+    if (init_result != 0) {
+        printf("ERROR POSIX: Failed to initialize mutex: %s\n", strerror(init_result));
+        pthread_mutexattr_destroy(&mutex_attr);
+        sem_close(h->data_sem);
+        sem_close(h->space_sem);
+        sem_unlink(data_sem_name);
+        sem_unlink(space_sem_name);
+        munmap(h->base_address, h->total_size);
+        close(h->fd);
+        if (h->is_owner) {
+            shm_unlink(h->name);
+        }
+        free(h);
+        *handle = NULL;
+        return SPM_XP_ERROR_PLATFORM;
+    }
+    
+    pthread_mutexattr_destroy(&mutex_attr);
+    printf("DEBUG POSIX: Mutex initialized successfully\n");
     
     return SPM_XP_SUCCESS;
 }
@@ -247,8 +380,8 @@ spm_xp_error_t spm_xp_shm_open(spm_xp_shm_handle_t** handle, const char* name, b
     char space_sem_name[SPM_XP_MAX_NAME_LEN];
     
     normalize_name(name, mutex_name, sizeof(mutex_name), NULL);
-    normalize_name(name, data_sem_name, sizeof(data_sem_name), NULL);
-    normalize_name(name, space_sem_name, sizeof(space_sem_name), NULL);
+    normalize_name(name, data_sem_name, sizeof(data_sem_name), "_data");
+    normalize_name(name, space_sem_name, sizeof(space_sem_name), "_space");
     
     /* Create/open mutex in shared memory */
     h->mutex = NULL;
@@ -258,16 +391,80 @@ spm_xp_error_t spm_xp_shm_open(spm_xp_shm_handle_t** handle, const char* name, b
     
     /* Allocate space for mutex in shared memory */
     size_t mutex_offset = sizeof(spm_xp_shm_header_t) + h->header->data_size;
+    
+    /* Debug: Add validation for mutex offset */
+    printf("DEBUG POSIX: mutex_offset calculation\n");
+    printf("  header_size = %zu\n", sizeof(spm_xp_shm_header_t));
+    printf("  data_size = %llu\n", (unsigned long long)h->header->data_size);
+    printf("  total_size = %zu\n", h->total_size);
+    printf("  mutex_offset = %zu\n", mutex_offset);
+    printf("  mutex_size = %zu\n", sizeof(pthread_mutex_t));
+    printf("  mutex_end_offset = %zu\n", mutex_offset + sizeof(pthread_mutex_t));
+    
+    /* CRITICAL DEBUG: Check if we're about to access out of bounds */
+    if (mutex_offset >= h->total_size) {
+        printf("CRITICAL ERROR: mutex_offset >= total_size! This will cause segmentation fault!\n");
+        printf("  mutex_offset = %zu, total_size = %zu\n", mutex_offset, h->total_size);
+    }
+    
+    /* Validate mutex offset is within bounds */
+    if (mutex_offset + sizeof(pthread_mutex_t) > h->total_size) {
+        printf("ERROR POSIX: Mutex offset exceeds shared memory bounds!\n");
+        printf("  mutex_offset + sizeof(pthread_mutex_t) = %zu\n",
+               mutex_offset + sizeof(pthread_mutex_t));
+        printf("  total_size = %zu\n", h->total_size);
+        pthread_mutexattr_destroy(&mutex_attr);
+        return SPM_XP_ERROR_CORRUPTED;
+    }
+    
     h->mutex = (pthread_mutex_t*)((uint8_t*)h->base_address + mutex_offset);
+    printf("DEBUG POSIX: mutex pointer = %p\n", (void*)h->mutex);
+    
+    printf("DEBUG CONSUMER: Mutex initialization check\n");
+    printf("  h->is_owner = %s\n", h->is_owner ? "true" : "false");
+    printf("  h->is_producer = %s\n", h->is_producer ? "true" : "false");
     
     if (h->is_owner) {
-        pthread_mutex_init(h->mutex, &mutex_attr);
+        printf("CRITICAL DEBUG: About to initialize mutex\n");
+        printf("  h->mutex = %p\n", (void*)h->mutex);
+        printf("  &mutex_attr = %p\n", (void*)&mutex_attr);
+        
+        /* Additional validation: check if mutex pointer is valid */
+        if ((uintptr_t)h->mutex < (uintptr_t)h->base_address ||
+            (uintptr_t)h->mutex + sizeof(pthread_mutex_t) > (uintptr_t)h->base_address + h->total_size) {
+            printf("CRITICAL ERROR: mutex pointer is outside shared memory bounds!\n");
+            printf("  This will cause segmentation fault during pthread_mutex_init!\n");
+            printf("  mutex = %p, base_address = %p, total_size = %zu\n",
+                   (void*)h->mutex, (void*)h->base_address, h->total_size);
+            pthread_mutexattr_destroy(&mutex_attr);
+            return SPM_XP_ERROR_CORRUPTED;
+        }
+        
+        int init_result = pthread_mutex_init(h->mutex, &mutex_attr);
+        printf("DEBUG POSIX: pthread_mutex_init result = %d\n", init_result);
+        if (init_result != 0) {
+            printf("ERROR POSIX: Failed to initialize mutex!\n");
+            printf("  Error: %s\n", strerror(init_result));
+            pthread_mutexattr_destroy(&mutex_attr);
+            return SPM_XP_ERROR_PLATFORM;
+        }
+        
+        printf("DEBUG POSIX: Mutex initialized successfully\n");
+    } else {
+        printf("DEBUG CONSUMER: Not mutex owner, skipping initialization\n");
+        printf("  This is correct behavior for consumers\n");
     }
     pthread_mutexattr_destroy(&mutex_attr);
     
     /* Create/open semaphores */
+    printf("DEBUG CONSUMER: Opening semaphores\n");
+    printf("  data_sem_name: %s\n", data_sem_name);
+    printf("  space_sem_name: %s\n", space_sem_name);
+    
     h->data_sem = sem_open(data_sem_name, O_CREAT, 0666, 0);
+    printf("  data_sem open result: %p\n", (void*)h->data_sem);
     if (h->data_sem == SEM_FAILED) {
+        printf("ERROR CONSUMER: Failed to open data semaphore: %s\n", strerror(errno));
         munmap(h->base_address, h->total_size);
         close(h->fd);
         free(h);
@@ -276,7 +473,9 @@ spm_xp_error_t spm_xp_shm_open(spm_xp_shm_handle_t** handle, const char* name, b
     }
     
     h->space_sem = sem_open(space_sem_name, O_CREAT, 0666, 1);
+    printf("  space_sem open result: %p\n", (void*)h->space_sem);
     if (h->space_sem == SEM_FAILED) {
+        printf("ERROR CONSUMER: Failed to open space semaphore: %s\n", strerror(errno));
         sem_close(h->data_sem);
         munmap(h->base_address, h->total_size);
         close(h->fd);
@@ -284,6 +483,8 @@ spm_xp_error_t spm_xp_shm_open(spm_xp_shm_handle_t** handle, const char* name, b
         *handle = NULL;
         return SPM_XP_ERROR_PLATFORM;
     }
+    
+    printf("DEBUG CONSUMER: Semaphores opened successfully\n");
     
     /* Register as consumer if applicable */
     if (!h->is_producer) {
@@ -428,6 +629,73 @@ spm_xp_error_t spm_xp_shm_write(spm_xp_shm_handle_t* handle, uint32_t type, cons
     
     /* Prepare message header */
     spm_xp_message_t* msg = (spm_xp_message_t*)(handle->data_area + write_pos);
+    
+    /* CRITICAL DEBUG: Check pointer arithmetic before access */
+    printf("CRITICAL DEBUG: Message pointer calculation\n");
+    printf("  handle->data_area = %p\n", (void*)handle->data_area);
+    printf("  write_pos = %" PRIu64 "\n", write_pos);
+    printf("  msg pointer = %p\n", (void*)msg);
+    printf("  handle->base_address = %p\n", (void*)handle->base_address);
+    printf("  handle->total_size = %zu\n", handle->total_size);
+    
+    /* Check if msg pointer is within shared memory bounds */
+    uintptr_t msg_start = (uintptr_t)msg;
+    uintptr_t shm_start = (uintptr_t)handle->base_address;
+    uintptr_t shm_end = shm_start + handle->total_size;
+    
+    printf("  msg_start = %p, shm_start = %p, shm_end = %p\n",
+           (void*)msg_start, (void*)shm_start, (void*)shm_end);
+    
+    if (msg_start < shm_start || msg_start >= shm_end) {
+        printf("CRITICAL ERROR: msg pointer is outside shared memory bounds!\n");
+        printf("  This will cause segmentation fault!\n");
+        pthread_mutex_unlock(handle->mutex);
+        sem_post(handle->space_sem);
+        return SPM_XP_ERROR_CORRUPTED;
+    }
+    
+    /* Enhanced safety check with detailed validation */
+    if (!handle->data_area) {
+        printf("ERROR POSIX: data_area is NULL!\n");
+        pthread_mutex_unlock(handle->mutex);
+        sem_post(handle->space_sem);
+        return SPM_XP_ERROR_CORRUPTED;
+    }
+    
+    if (write_pos >= handle->header->data_size) {
+        printf("ERROR POSIX: write_pos exceeds data_size!\n");
+        printf("  write_pos=%" PRIu64 ", data_size=%" PRIu64 "\n",
+               write_pos, handle->header->data_size);
+        pthread_mutex_unlock(handle->mutex);
+        sem_post(handle->space_sem);
+        return SPM_XP_ERROR_CORRUPTED;
+    }
+    
+    /* Check if message header fits within data area */
+    if (write_pos + sizeof(spm_xp_message_t) > handle->header->data_size) {
+        printf("ERROR POSIX: Message header exceeds data area bounds!\n");
+        printf("  write_pos=%" PRIu64 ", header_size=%zu, data_size=%" PRIu64 "\n",
+               write_pos, sizeof(spm_xp_message_t), handle->header->data_size);
+        pthread_mutex_unlock(handle->mutex);
+        sem_post(handle->space_sem);
+        return SPM_XP_ERROR_CORRUPTED;
+    }
+    
+    /* Check if total message fits within data area (considering wrap-around) */
+    if (write_pos + total_msg_size > handle->header->data_size + sizeof(spm_xp_message_t)) {
+        printf("ERROR POSIX: Total message size exceeds available space!\n");
+        printf("  write_pos=%" PRIu64 ", total_msg_size=%zu, data_size=%" PRIu64 "\n",
+               write_pos, total_msg_size, handle->header->data_size);
+        pthread_mutex_unlock(handle->mutex);
+        sem_post(handle->space_sem);
+        return SPM_XP_ERROR_CORRUPTED;
+    }
+    
+    printf("DEBUG POSIX: Message write validation passed\n");
+    printf("  msg pointer = %p\n", (void*)msg);
+    printf("  write_pos = %" PRIu64 "\n", write_pos);
+    printf("  total_msg_size = %zu\n", total_msg_size);
+    
     msg->size = (uint32_t)size;
     msg->type = type;
     msg->timestamp = get_timestamp_us_internal();
@@ -435,18 +703,50 @@ spm_xp_error_t spm_xp_shm_write(spm_xp_shm_handle_t* handle, uint32_t type, cons
     msg->flags = 0;
     
     /* Copy message data - handle wrap-around if needed */
+    printf("CRITICAL DEBUG: Message data copy validation\n");
+    printf("  write_pos + sizeof(spm_xp_message_t) + size = %zu\n",
+           (size_t)(write_pos + sizeof(spm_xp_message_t) + size));
+    printf("  data_size = %" PRIu64 "\n", data_size);
+    printf("  size = %zu\n", size);
+    
     if (write_pos + sizeof(spm_xp_message_t) + size <= data_size) {
         /* Simple case: message is contiguous */
+        printf("  Using contiguous copy\n");
+        printf("  msg->data = %p, data = %p, size = %zu\n",
+               (void*)msg->data, (void*)data, size);
         memcpy(msg->data, data, size);
     } else {
         /* Complex case: message wraps around buffer boundary */
+        printf("  Using wrap-around copy\n");
         size_t first_part = data_size - (write_pos + sizeof(spm_xp_message_t));
         size_t second_part = size - first_part;
         
+        printf("  first_part = %zu, second_part = %zu\n", first_part, second_part);
+        
+        /* Validate first_part calculation */
+        if (first_part > size) {
+            printf("CRITICAL ERROR: first_part > size! This indicates calculation error!\n");
+            pthread_mutex_unlock(handle->mutex);
+            sem_post(handle->space_sem);
+            return SPM_XP_ERROR_CORRUPTED;
+        }
+        
+        /* Validate second_part is not negative */
+        if (second_part > size) {
+            printf("CRITICAL ERROR: second_part > size! This indicates calculation error!\n");
+            pthread_mutex_unlock(handle->mutex);
+            sem_post(handle->space_sem);
+            return SPM_XP_ERROR_CORRUPTED;
+        }
+        
         /* Copy first part */
+        printf("  Copying first part: msg->data = %p, data = %p, size = %zu\n",
+               (void*)msg->data, (void*)data, first_part);
         memcpy(msg->data, data, first_part);
         
         /* Copy second part to beginning of buffer */
+        printf("  Copying second part: handle->data_area = %p, data_offset = %zu, size = %zu\n",
+               (void*)handle->data_area, first_part, second_part);
         memcpy(handle->data_area, (const uint8_t*)data + first_part, second_part);
     }
     
@@ -480,6 +780,9 @@ spm_xp_error_t spm_xp_shm_read(spm_xp_shm_handle_t* handle, uint32_t* type, void
     }
     
     /* Wait for data with timeout */
+    printf("DEBUG CONSUMER READ: Waiting for data, timeout_ms=%u\n", timeout_ms);
+    printf("  handle->data_sem = %p\n", (void*)handle->data_sem);
+    
     if (timeout_ms > 0) {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
@@ -487,18 +790,28 @@ spm_xp_error_t spm_xp_shm_read(spm_xp_shm_handle_t* handle, uint32_t* type, void
         ts.tv_sec += timeout_ms / 1000 + ts.tv_nsec / 1000000000;
         ts.tv_nsec %= 1000000000;
         
-        if (sem_timedwait(handle->data_sem, &ts) == -1) {
+        printf("  Using sem_timedwait with timeout\n");
+        int sem_result = sem_timedwait(handle->data_sem, &ts);
+        printf("  sem_timedwait result: %d\n", sem_result);
+        if (sem_result == -1) {
+            printf("  sem_timedwait error: %s\n", strerror(errno));
             if (errno == ETIMEDOUT) {
                 return SPM_XP_ERROR_TIMEOUT;
             }
             return SPM_XP_ERROR_PLATFORM;
         }
+        printf("  Successfully acquired data semaphore\n");
     } else if (timeout_ms == 0) {
+        printf("  Using sem_trywait\n");
         if (sem_trywait(handle->data_sem) == -1) {
+            printf("  sem_trywait failed: %s\n", strerror(errno));
             return SPM_XP_ERROR_TIMEOUT;
         }
+        printf("  Successfully acquired data semaphore with trywait\n");
     } else {
+        printf("  Using sem_wait (blocking)\n");
         sem_wait(handle->data_sem);
+        printf("  Successfully acquired data semaphore with wait\n");
     }
     
     /* Wait for mutex with timeout */
@@ -524,21 +837,36 @@ spm_xp_error_t spm_xp_shm_read(spm_xp_shm_handle_t* handle, uint32_t* type, void
     
     /* Get consumer read position */
     uint64_t consumer_read_pos = 0;
+    printf("DEBUG CONSUMER READ: Getting consumer read position\n");
+    printf("  handle->consumer_id = %u\n", handle->consumer_id);
+    printf("  SPM_XP_MAX_CONSUMERS = %u\n", SPM_XP_MAX_CONSUMERS);
+    
     if (handle->consumer_id < SPM_XP_MAX_CONSUMERS) {
         consumer_read_pos = handle->header->consumer_positions[handle->consumer_id];
+        printf("  Using consumer-specific position: %" PRIu64 "\n", consumer_read_pos);
     } else {
         consumer_read_pos = handle->header->read_pos;
+        printf("  Using global read position: %" PRIu64 "\n", consumer_read_pos);
     }
     
     /* Check if there's data to read */
     uint64_t write_pos = handle->header->write_pos;
     uint64_t data_size = handle->header->data_size;
     
+    printf("  Position check:\n");
+    printf("    consumer_read_pos = %" PRIu64 "\n", consumer_read_pos);
+    printf("    write_pos = %" PRIu64 "\n", write_pos);
+    printf("    data_size = %" PRIu64 "\n", data_size);
+    printf("    item_count = %" PRIu64 "\n", handle->header->item_count);
+    
     if (consumer_read_pos == write_pos) {
+        printf("  No data available (consumer_read_pos == write_pos)\n");
         pthread_mutex_unlock(handle->mutex);
         sem_post(handle->data_sem);
         return SPM_XP_ERROR_NO_DATA;
     }
+    
+    printf("  Data is available for reading\n");
     
     /* Read message header */
     spm_xp_message_t* msg = (spm_xp_message_t*)(handle->data_area + consumer_read_pos);

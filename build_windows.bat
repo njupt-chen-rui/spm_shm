@@ -2,8 +2,8 @@
 echo Building XPlatformSHM...
 echo.
 
-if not exist "build" mkdir build
-cd build
+if not exist "win_build" mkdir win_build
+cd win_build
 
 echo Running CMake configuration...
 cmake .. -G "Visual Studio 16 2019" -A x64

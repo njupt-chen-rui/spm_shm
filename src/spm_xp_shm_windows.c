@@ -146,14 +146,21 @@ spm_xp_error_t spm_xp_shm_create(spm_xp_shm_handle_t** handle, const char* name,
     );
     
     if (!h->base_address) {
+        printf("ERROR: MapViewOfFile failed! GetLastError() = %d\n", GetLastError());
         CloseHandle(h->file_mapping);
         free(h);
         *handle = NULL;
         return SPM_XP_ERROR_PLATFORM;
     }
     
+    printf("DEBUG: Shared memory mapped successfully at %p, size=%zu\n",
+           h->base_address, h->total_size);
+    
     h->header = (spm_xp_shm_header_t*)h->base_address;
     h->data_area = (uint8_t*)h->base_address + sizeof(spm_xp_shm_header_t);
+    
+    printf("DEBUG: header=%p, data_area=%p, header_size=%zu\n",
+           (void*)h->header, (void*)h->data_area, sizeof(spm_xp_shm_header_t));
     
     /* Initialize header if we created it */
     if (h->is_owner) {
@@ -394,6 +401,15 @@ spm_xp_error_t spm_xp_shm_write(spm_xp_shm_handle_t* handle, uint32_t type, cons
     /* Debug: print message address information */
     printf("Write Debug: msg address=%p, data_area=%p, write_pos=%" PRIu64 "\n",
            (void*)msg, (void*)handle->data_area, write_pos);
+    
+    /* Additional safety check */
+    if (!handle->data_area || write_pos >= handle->header->data_size) {
+        printf("ERROR: Invalid write position or data_area!\n");
+        printf("  data_area=%p, write_pos=%" PRIu64 ", data_size=%" PRIu64 "\n",
+               (void*)handle->data_area, write_pos, handle->header->data_size);
+        ReleaseMutex(handle->mutex);
+        return SPM_XP_ERROR_CORRUPTED;
+    }
     
     msg->size = (uint32_t)size;
     msg->type = type;

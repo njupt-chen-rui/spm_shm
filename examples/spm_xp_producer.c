@@ -27,6 +27,10 @@ void signal_handler(int sig) {
 }
 
 int main(int argc, char* argv[]) {
+    /* Immediate debug output to see if we reach main */
+    printf("DEBUG: main() function entered\n");
+    fflush(stdout);
+    
     /* Set up signal handling */
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
@@ -95,25 +99,60 @@ int main(int argc, char* argv[]) {
     printf("\n");
     
     /* Create shared memory */
+    printf("DEBUG: About to create shared memory...\n");
+    printf("  channel_name: %s\n", channel_name);
+    printf("  buffer_size: %zu\n", buffer_size);
+    printf("  header_size: %zu\n", sizeof(spm_xp_shm_header_t));
+    printf("  total_size_needed: %zu\n", buffer_size + sizeof(spm_xp_shm_header_t));
+    
     spm_xp_shm_handle_t* shm = NULL;
-    spm_xp_error_t err = spm_xp_shm_create(&shm, channel_name, buffer_size, 
+    spm_xp_error_t err = spm_xp_shm_create(&shm, channel_name, buffer_size,
                                    SPM_XP_FLAG_ZERO_INIT);
     
+    printf("DEBUG: spm_xp_shm_create returned: %d\n", err);
+    printf("DEBUG: shm handle pointer: %p\n", (void*)shm);
+    
     if (err != SPM_XP_SUCCESS) {
-        fprintf(stderr, "Failed to create shared memory: %s\n", 
+        fprintf(stderr, "Failed to create shared memory: %s\n",
                 spm_xp_error_string(err));
         return 1;
     }
+    
+    printf("DEBUG: Shared memory created successfully, about to get header...\n");
     
     printf("Shared memory created successfully\n");
     
     /* Get header for statistics */
     spm_xp_shm_header_t* header = spm_xp_shm_get_header(shm);
-    if (header) {
-        printf("Memory info:\n");
-        printf("  Total size: %llu bytes\n", (unsigned long long)header->total_size);
-        printf("  Data size: %llu bytes\n", (unsigned long long)header->data_size);
-        printf("  Max consumers: %u\n", header->max_consumers);
+    printf("DEBUG: header pointer = %p\n", (void*)header);
+    
+    /* Additional validation checks */
+    void* shm_addr = spm_xp_shm_get_address(shm);
+    size_t shm_size = spm_xp_shm_get_size(shm);
+    printf("DEBUG: shared memory address = %p, size = %zu\n", shm_addr, shm_size);
+    
+    if (header && shm_addr) {
+        /* Validate header is within shared memory bounds */
+        uintptr_t header_start = (uintptr_t)header;
+        uintptr_t shm_start = (uintptr_t)shm_addr;
+        uintptr_t shm_end = shm_start + shm_size;
+        
+        printf("DEBUG: header_start = %p, shm_start = %p, shm_end = %p\n",
+               (void*)header_start, (void*)shm_start, (void*)shm_end);
+        
+        if (header_start < shm_start || header_start + sizeof(spm_xp_shm_header_t) > shm_end) {
+            printf("ERROR: Header is outside shared memory bounds!\n");
+            printf("  Expected range: %p - %p\n", (void*)shm_start, (void*)shm_end);
+            printf("  Header location: %p - %p\n",
+                   (void*)header_start, (void*)(header_start + sizeof(spm_xp_shm_header_t)));
+        } else {
+            printf("Memory info:\n");
+            printf("  Total size: %llu bytes\n", (unsigned long long)header->total_size);
+            printf("  Data size: %llu bytes\n", (unsigned long long)header->data_size);
+            printf("  Max consumers: %u\n", header->max_consumers);
+        }
+    } else {
+        printf("ERROR: Failed to get shared memory header or address!\n");
     }
     printf("\nSending messages...\n\n");
     
@@ -134,12 +173,18 @@ int main(int argc, char* argv[]) {
                  platform, message_count + 1, channel_name, time_str);
 
         /* Debug: print initial position information */
-        printf("Initial positions: write_pos=%" PRIu64 ", read_pos=%" PRIu64 ", data_size=%" PRIu64 "\n",
-               header->write_pos, header->read_pos, header->data_size);
+        if (header) {
+            printf("Initial positions: write_pos=%" PRIu64 ", read_pos=%" PRIu64 ", data_size=%" PRIu64 "\n",
+                   header->write_pos, header->read_pos, header->data_size);
+        } else {
+            printf("ERROR: Cannot print positions - header is NULL!\n");
+        }
 
         /* Send message */
         size_t msg_len = strlen(message_buffer) + 1;
+        printf("DEBUG: About to write message, length=%zu\n", msg_len);
         err = spm_xp_shm_write(shm, 1, message_buffer, msg_len, 5000);
+        printf("DEBUG: Write result: %s\n", spm_xp_error_string(err));
         
         if (err == SPM_XP_SUCCESS) {
             /* Calculate and display checksum for debugging */
