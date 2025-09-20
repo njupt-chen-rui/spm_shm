@@ -287,7 +287,10 @@ void spm_xp_memory_manager_destroy(spm_xp_memory_manager_t* manager) {
     }
 }
 
-/* 分配内存块 */
+/* 分配内存块
+ * 新实现：将块的 data 区放入 memory-manager 的 shared-memory data 区（位于 mgr->shm 的 data area 内，
+ * memory manager header 和 blocks 数组在该 data area 的起始处）。不再使用 malloc。
+ */
 spm_xp_error_t spm_xp_memory_allocate(
     spm_xp_memory_manager_t* manager,
     size_t size,
@@ -297,64 +300,89 @@ spm_xp_error_t spm_xp_memory_allocate(
     if (!manager || !ptr || !block_id || size == 0) {
         return SPM_XP_ERROR_INVALID_PARAM;
     }
-    
+
     /* 获取互斥锁 */
     spm_xp_error_t err = spm_xp_mutex_lock(manager->mutex, SPM_XP_TIMEOUT_INFINITE);
     if (err != SPM_XP_SUCCESS) {
         return err;
     }
-    
-    /* 查找空闲块 */
+
+    /* 查找或创建空闲块 */
     uint32_t internal_id;
     err = find_free_block(manager, size, &internal_id);
     if (err != SPM_XP_SUCCESS) {
         spm_xp_mutex_unlock(manager->mutex);
         return err;
     }
-    
+
     /* 获取内存块并标记为已使用 */
     spm_xp_memory_block_t* block = &manager->blocks[internal_id];
-    
+
     /* 确保所有字段都正确初始化 */
     if (block->magic != SPM_XP_MEM_MAGIC) {
         block->magic = SPM_XP_MEM_MAGIC;
     }
     block->flags |= SPM_XP_MEM_FLAG_USED;
-    block->used = 0;  /* 初始使用大小为0，因为虽然块已被分配，但还没有实际写入数据 */
+    block->used = 0;
     block->write_pos = 0;
     block->read_pos = 0;
-    block->ref_count = 0;  /* 初始引用计数为0 */
+    block->ref_count = 0;
     block->padding = 0;
-    
-    /* 分配实际的内存块 */
-    void* data_ptr = malloc(size);
-    if (!data_ptr) {
+    block->size = size;
+
+    /* 获取 memory-manager 在 shared-memory data area 的指针（注意：spm_xp_shm_get_ptr 返回的是 data_area） */
+    size_t shm_size = 0;
+    uint8_t* shm_ptr = (uint8_t*)spm_xp_shm_get_ptr(manager->shm, &shm_size);
+    if (!shm_ptr) {
+        /* 无法获取 shared memory 指针 */
+        /* 回退：标记块为未使用并返回错误 */
+        block->flags &= ~SPM_XP_MEM_FLAG_USED;
+        spm_xp_mutex_unlock(manager->mutex);
+        return SPM_XP_ERROR_PLATFORM;
+    }
+
+    /* memory-manager header 位于 shm_ptr 开头 */
+    spm_xp_memory_manager_header_t* header = (spm_xp_memory_manager_header_t*)shm_ptr;
+
+    /* 计算 blocks 数组后面的数据区基址（相对于 shm_ptr） */
+    size_t blocks_array_size = SPM_XP_MEM_MAX_BLOCKS * sizeof(spm_xp_memory_block_t);
+    uint8_t* data_area_base = shm_ptr + sizeof(spm_xp_memory_manager_header_t) + blocks_array_size;
+
+    /* 可用数据区大小（相对于 data_area_base） */
+    size_t data_area_capacity = 0;
+    if (shm_size > (sizeof(spm_xp_memory_manager_header_t) + blocks_array_size)) {
+        data_area_capacity = shm_size - (sizeof(spm_xp_memory_manager_header_t) + blocks_array_size);
+    } else {
+        data_area_capacity = 0;
+    }
+
+    /* 检查是否有足够空间放入该块 */
+    if (header->used_size + size > data_area_capacity) {
+        /* 不足：撤销分配标记并返回错误 */
+        block->flags &= ~SPM_XP_MEM_FLAG_USED;
         spm_xp_mutex_unlock(manager->mutex);
         return SPM_XP_ERROR_OUT_OF_MEMORY;
     }
-    
-    /* 初始化内存 */
+
+    /* 分配：在 data area 上顺序划分 */
+    uint64_t alloc_offset = (uint64_t)header->used_size; /* 相对于 data_area_base 的偏移 */
+    block->data_offset = alloc_offset;
+    void* data_ptr = (void*)(data_area_base + alloc_offset);
+
+    /* 清零初始化 */
     memset(data_ptr, 0, size);
-    
+
+    /* 更新 header 使用统计 */
+    header->used_size += size;
+    header->alloc_count++;
+
+    /* 返回结果 */
     *ptr = data_ptr;
-    *block_id = internal_id + 1;  /* 返回从1开始的块ID */
-    
-    /* 更新统计信息 */
-    size_t shm_size = 0;
-    uint8_t* shm_ptr = (uint8_t*)spm_xp_shm_get_ptr(manager->shm, &shm_size);
-    if (shm_ptr) {
-        spm_xp_memory_manager_header_t* header = (spm_xp_memory_manager_header_t*)shm_ptr;
-        if (header && header->magic == 0x4D4D4700) {  /* "MMG\0" */
-            /* 更新分配计数 */
-            header->alloc_count++;
-            /* 注意：used_size 不在这里增加，因为 block->used 初始为0，
-             * 实际使用的大小将在数据写入时通过其他函数更新 */
-        }
-    }
-    
+    *block_id = internal_id + 1; /* 1-based */
+
     /* 释放互斥锁 */
     spm_xp_mutex_unlock(manager->mutex);
-    
+
     return SPM_XP_SUCCESS;
 }
 
@@ -439,40 +467,43 @@ spm_xp_error_t spm_xp_memory_free(
     if (!manager) {
         return SPM_XP_ERROR_INVALID_PARAM;
     }
-    
+
     /* 转换为内部块ID */
     if (block_id == 0) {
         return SPM_XP_MEM_ERROR_INVALID_BLOCK;
     }
     uint32_t internal_id = block_id - 1;
-    
+
     /* 验证块ID */
     if (internal_id >= manager->block_count) {
         return SPM_XP_MEM_ERROR_INVALID_BLOCK;
     }
-    
+
     /* 获取互斥锁 */
     spm_xp_error_t err = spm_xp_mutex_lock(manager->mutex, SPM_XP_TIMEOUT_INFINITE);
     if (err != SPM_XP_SUCCESS) {
         return err;
     }
-    
+
     spm_xp_memory_block_t* block = &manager->blocks[internal_id];
-    
+
     /* 检查块是否已锁定 */
     if (block->flags & SPM_XP_MEM_FLAG_LOCKED) {
         spm_xp_mutex_unlock(manager->mutex);
         return SPM_XP_MEM_ERROR_BLOCK_LOCKED;
     }
-    
-    /* 标记块为未使用 */
+
+    /* 标记块为未使用并清理元数据 */
     block->flags &= ~SPM_XP_MEM_FLAG_USED;
-    size_t freed_used_size = block->used;  /* 释放实际使用的部分 */
+    size_t freed_size = (size_t)block->size;  /* 释放分配的整个块 */
     block->used = 0;
     block->write_pos = 0;
     block->read_pos = 0;
     block->ref_count = 0;
-    
+    block->data_offset = 0;
+    block->size = 0;
+    block->magic = 0;
+
     /* 更新统计信息 */
     size_t shm_size = 0;
     uint8_t* shm_ptr = (uint8_t*)spm_xp_shm_get_ptr(manager->shm, &shm_size);
@@ -480,20 +511,25 @@ spm_xp_error_t spm_xp_memory_free(
         spm_xp_memory_manager_header_t* header = (spm_xp_memory_manager_header_t*)shm_ptr;
         if (header && header->magic == 0x4D4D4700) {  /* "MMG\0" */
             /* 检查used_size是否会下溢 */
-            if (header->used_size >= freed_used_size) {
-                header->used_size -= freed_used_size;
+            if (header->used_size >= freed_size) {
+                header->used_size -= freed_size;
+            } else {
+                header->used_size = 0;
             }
             header->free_count++;
         }
     }
-    
+
     /* 释放互斥锁 */
     spm_xp_mutex_unlock(manager->mutex);
-    
+
     return SPM_XP_SUCCESS;
 }
 
-/* 获取内存块指针 */
+/* 获取内存块指针
+ * 新实现：返回共享内存内的数据指针（data area 位于 spm_xp_shm 的 data_area 开始处，
+ * memory-manager 内部 header + blocks 位于 data_area 的起始处，因此真实数据位于其后）
+ */
 spm_xp_error_t spm_xp_memory_get_ptr(
     spm_xp_memory_manager_t* manager,
     uint32_t block_id,
@@ -503,27 +539,37 @@ spm_xp_error_t spm_xp_memory_get_ptr(
     if (!manager || !ptr) {
         return SPM_XP_ERROR_INVALID_PARAM;
     }
-    
+
     /* 转换为内部块ID */
     if (block_id == 0) {
         return SPM_XP_MEM_ERROR_INVALID_BLOCK;
     }
     uint32_t internal_id = block_id - 1;
-    
+
     /* 验证内存块 */
     if (!validate_memory_block(manager, block_id)) {
         return SPM_XP_MEM_ERROR_INVALID_BLOCK;
     }
-    
-    /* 注意：当前实现返回NULL，因为实际的内存在调用者处通过malloc分配
-     * 在实际应用中，这里应该返回一个有效的指针
-     */
-    *ptr = NULL;
-    
-    if (size) {
-        *size = manager->blocks[internal_id].size;
+
+    /* 获取 shared memory data area pointer（shm_ptr 指向 memory-manager header） */
+    size_t shm_size = 0;
+    uint8_t* shm_ptr = (uint8_t*)spm_xp_shm_get_ptr(manager->shm, &shm_size);
+    if (!shm_ptr) {
+        return SPM_XP_ERROR_PLATFORM;
     }
-    
+
+    /* data area base 在 memory-manager header 和 blocks 数组之后（相对于 shm_ptr） */
+    size_t blocks_array_size = SPM_XP_MEM_MAX_BLOCKS * sizeof(spm_xp_memory_block_t);
+    uint8_t* data_area_base = shm_ptr + sizeof(spm_xp_memory_manager_header_t) + blocks_array_size;
+
+    spm_xp_memory_block_t* block = &manager->blocks[internal_id];
+
+    /* 计算指针并返回 */
+    *ptr = (void*)(data_area_base + block->data_offset);
+    if (size) {
+        *size = (size_t)block->size;
+    }
+
     return SPM_XP_SUCCESS;
 }
 

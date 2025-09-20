@@ -20,7 +20,8 @@ typedef struct spm_xp_memory_block {
     volatile uint64_t write_pos; /* 写入位置 */
     volatile uint64_t read_pos;  /* 读取位置 */
     uint32_t ref_count;          /* 引用计数 */
-    uint32_t padding;            /* 填充 */
+    uint64_t data_offset;        /* 偏移：数据区相对于 shared-memory 基址的偏移 */
+    uint32_t padding;            /* 填充（保持对齐） */
 } spm_xp_memory_block_t;
 
 /* 内存管理器 */

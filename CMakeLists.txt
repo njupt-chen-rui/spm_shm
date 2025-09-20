@@ -50,6 +50,7 @@ endif()
 # Source files
 set(LIB_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/spm_xp_shm.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/spm_ip_shm.h
 )
 
 set(LIB_SOURCES
@@ -58,6 +59,7 @@ set(LIB_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_xp_serialization.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_xp_sync_manager.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_xp_complex_data.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_ip_shm.c
 )
 
 # Platform-specific sources
@@ -114,6 +116,17 @@ target_link_libraries(spm_xp_producer spm_xp_shm_static)
 add_executable(spm_xp_consumer ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_xp_consumer.c)
 target_link_libraries(spm_xp_consumer spm_xp_shm_static)
 
+# New: spm_ip interface example programs (migrated examples)
+# These examples demonstrate the spm_ip wrapper usage (producer/consumer and complex data).
+add_executable(spm_ip_producer ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_producer.c)
+target_link_libraries(spm_ip_producer spm_xp_shm_static)
+
+add_executable(spm_ip_consumer ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_consumer.c)
+target_link_libraries(spm_ip_consumer spm_xp_shm_static)
+
+add_executable(spm_ip_complex_data ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_complex_data.c)
+target_link_libraries(spm_ip_complex_data spm_xp_shm_static)
+
 # Optional: Build test programs
 option(BUILD_TESTS "Build test programs" ON)
 if(BUILD_TESTS)
@@ -123,48 +136,56 @@ if(BUILD_TESTS)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_build.c")
         add_executable(spm_xp_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_build.c)
         target_link_libraries(spm_xp_test spm_xp_shm_static)
-        add_test(NAME BasicTest COMMAND spm_xp_test)
+        # Use full target file path so tests work with multi-config generators (Visual Studio)
+        add_test(NAME BasicTest COMMAND $<TARGET_FILE:spm_xp_test>)
     endif()
     
     # Add comprehensive test suite
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_xp_shm.c")
         add_executable(spm_xp_test_suite ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_xp_shm.c)
         target_link_libraries(spm_xp_test_suite spm_xp_shm_static)
-        add_test(NAME FullTestSuite COMMAND spm_xp_test_suite)
+        add_test(NAME FullTestSuite COMMAND $<TARGET_FILE:spm_xp_test_suite>)
     endif()
     
     # Add memory manager unit tests
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_memory_manager.c")
         add_executable(spm_xp_test_memory ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_memory_manager.c)
         target_link_libraries(spm_xp_test_memory spm_xp_shm_static)
-        add_test(NAME MemoryManagerTests COMMAND spm_xp_test_memory)
+        add_test(NAME MemoryManagerTests COMMAND $<TARGET_FILE:spm_xp_test_memory>)
     endif()
-    
+
+    # Add spm_ip_shm tests (wrapper-level API tests)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_ip_shm.c")
+        add_executable(spm_ip_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_ip_shm.c)
+        target_link_libraries(spm_ip_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmTest COMMAND $<TARGET_FILE:spm_ip_test>)
+    endif()
+
     # Add producer-consumer test
-    add_test(NAME ProducerConsumerTest
-             COMMAND ${CMAKE_COMMAND} -E env
-             $<TARGET_FILE:spm_xp_producer> --count 10 &
-             $<TARGET_FILE:spm_xp_consumer> --count 10)
+    # Use platform-specific invocation to avoid using shell background (&) which breaks on Windows/multi-config.
+    if(WIN32)
+        # On Windows use cmd to start producer in background, sleep briefly, then run consumer.
+        add_test(NAME ProducerConsumerTest
+                 COMMAND cmd /C "start \"\" /B \"$<TARGET_FILE:spm_xp_producer>\" --count 10 --interval 100 & timeout /T 1 /NOBREAK > NUL & \"$<TARGET_FILE:spm_xp_consumer>\" --count 10")
+    else()
+        # On Unix-like systems use /bin/sh -c to background producer then run consumer.
+        add_test(NAME ProducerConsumerTest
+                 COMMAND /bin/sh -c \"$<TARGET_FILE:spm_xp_producer> --count 10 --interval 100 & sleep 1; $<TARGET_FILE:spm_xp_consumer> --count 10\")
+    endif()
 endif()
 
 # Optional: Build examples
 option(BUILD_EXAMPLES "Build example programs" ON)
 if(BUILD_EXAMPLES)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/example_simple.c")
-        add_executable(example_simple ${CMAKE_CURRENT_SOURCE_DIR}/examples/example_simple.c)
-        target_link_libraries(example_simple spm_xp_shm_static)
-    endif()
-    
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/example_advanced.c")
-        add_executable(example_advanced ${CMAKE_CURRENT_SOURCE_DIR}/examples/example_advanced.c)
-        target_link_libraries(example_advanced spm_xp_shm_static)
-    endif()
-    
     # Add specific example executables
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/example_memory_rw.c")
-        add_executable(example_memory_rw ${CMAKE_CURRENT_SOURCE_DIR}/examples/example_memory_rw.c)
-        target_link_libraries(example_memory_rw spm_xp_shm_static)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_memory_rw.c")
+        add_executable(spm_ip_memory_rw ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_memory_rw.c)
+        target_link_libraries(spm_ip_memory_rw spm_xp_shm_static)
     endif()
+
+    # Named-metadata example removed (implementation deleted)
+    # The spm_xp_named_metadata implementation was removed from the project,
+    # so this example is intentionally not built to avoid unresolved symbols.
     
     # Add any other example files found in examples directory
     file(GLOB EXAMPLE_FILES "${CMAKE_CURRENT_SOURCE_DIR}/examples/example_*.c")
@@ -196,7 +217,8 @@ if(TARGET spm_xp_test_suite)
             RUNTIME DESTINATION bin/tests)
 endif()
 
-install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/include/spm_xp_shm.h
+install(FILES
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/spm_xp_shm.h
         DESTINATION include)
 
 # Package configuration

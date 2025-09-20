@@ -360,126 +360,126 @@ spm_xp_error_t spm_xp_shm_write(spm_xp_shm_handle_t* handle, uint32_t type, cons
     if (!handle || !data || size == 0) {
         return SPM_XP_ERROR_INVALID_PARAM;
     }
-    
+
     /* Calculate total message size including header */
     size_t total_msg_size = sizeof(spm_xp_message_t) + size;
-    
+
     /* Wait for mutex with timeout */
     DWORD wait_result = WaitForSingleObject(handle->mutex, timeout_ms);
     if (wait_result != WAIT_OBJECT_0) {
         return SPM_XP_ERROR_TIMEOUT;
     }
-    
+
     /* Check if there's enough space */
     uint64_t write_pos = handle->header->write_pos;
     uint64_t read_pos = handle->header->read_pos;
     uint64_t data_size = handle->header->data_size;
-    
+
     /* Debug: print initial position information */
     printf("Initial positions: write_pos=%" PRIu64 ", read_pos=%" PRIu64 ", data_size=%" PRIu64 "\n",
            write_pos, read_pos, data_size);
-    
-    /* Calculate available space */
+
+    /* Calculate available space (handle wrap correctly) */
     uint64_t available_space;
     if (write_pos >= read_pos) {
         available_space = data_size - (write_pos - read_pos);
     } else {
         available_space = read_pos - write_pos;
     }
-    
+
     /* Reserve space for message header and alignment */
-    available_space -= sizeof(spm_xp_message_t) + 7; /* 7 bytes for alignment */
-    
+    if (available_space <= sizeof(spm_xp_message_t) + 7) {
+        ReleaseMutex(handle->mutex);
+        return SPM_XP_ERROR_BUFFER_FULL;
+    }
+    available_space -= (sizeof(spm_xp_message_t) + 7); /* 7 bytes for alignment */
+
     if (available_space < total_msg_size) {
         ReleaseMutex(handle->mutex);
         return SPM_XP_ERROR_BUFFER_FULL;
     }
-    
-    /* Prepare message header */
-    spm_xp_message_t* msg = (spm_xp_message_t*)(handle->data_area + write_pos);
-    
-    /* Debug: print message address information */
-    printf("Write Debug: msg address=%p, data_area=%p, write_pos=%" PRIu64 "\n",
-           (void*)msg, (void*)handle->data_area, write_pos);
-    
-    /* Additional safety check */
-    if (!handle->data_area || write_pos >= handle->header->data_size) {
-        printf("ERROR: Invalid write position or data_area!\n");
-        printf("  data_area=%p, write_pos=%" PRIu64 ", data_size=%" PRIu64 "\n",
-               (void*)handle->data_area, write_pos, handle->header->data_size);
+
+    /*
+     * Ensure message header won't cross the buffer boundary.
+     * If header would cross the end of buffer, place header at beginning (wrap).
+     */
+    uint64_t target_pos = write_pos;
+    if (target_pos + sizeof(spm_xp_message_t) > data_size) {
+        /* Move to buffer start to place header contiguously */
+        target_pos = 0;
+    }
+
+    /* Prepare header in a local structure so we can compute checksum reliably */
+    spm_xp_message_t header;
+    memset(&header, 0, sizeof(header));
+    header.size = (uint32_t)size;
+    header.type = type;
+    header.timestamp = get_timestamp_us_internal();
+    header.sequence = handle->header->sequence++;
+    header.flags = 0;
+    header.checksum = 0; /* will fill after calculation */
+
+    /* Build a contiguous buffer (header + data) to calculate checksum even if ring wraps */
+    size_t calc_len = sizeof(spm_xp_message_t) + size;
+    uint8_t* calc_buf = (uint8_t*)malloc(calc_len);
+    if (!calc_buf) {
         ReleaseMutex(handle->mutex);
-        return SPM_XP_ERROR_CORRUPTED;
+        return SPM_XP_ERROR_OUT_OF_MEMORY;
     }
-    
-    msg->size = (uint32_t)size;
-    msg->type = type;
-    msg->timestamp = get_timestamp_us_internal();
-    msg->sequence = handle->header->sequence++;
-    msg->flags = 0;
-    
-    /* Debug: Print the first few bytes of the input data */
-    printf("First 16 bytes of input data: ");
-    for (int i = 0; i < 16 && i < size; i++) {
-        printf("%02x ", ((uint8_t*)data)[i]);
-    }
-    printf("\n");
-    
-    /* Copy message data - handle wrap-around if needed */
-    if (write_pos + sizeof(spm_xp_message_t) + size <= data_size) {
-        /* Simple case: message is contiguous */
-        printf("Simple case: message is contiguous in write\n");
-        printf("  Copying from %p to %p, size=%zu\n", data, (void*)msg->data, size);
-        memcpy(msg->data, data, size);
-        
-        /* Debug: Print the first few bytes of the message data after copying */
-        printf("First 16 bytes of message data after copying: ");
-        for (int i = 0; i < 16 && i < size; i++) {
-            printf("%02x ", msg->data[i]);
-        }
-        printf("\n");
-    } else {
-        /* Complex case: message wraps around buffer boundary */
-        size_t first_part = data_size - (write_pos + sizeof(spm_xp_message_t));
-        size_t second_part = size - first_part;
-        
-        printf("Write message wraps around: first_part=%zu, second_part=%zu\n", first_part, second_part);
-        
-        /* Copy first part */
-        memcpy(msg->data, data, first_part);
-        
-        /* Copy second part to beginning of buffer */
-        memcpy(handle->data_area, (const uint8_t*)data + first_part, second_part);
-    }
-    
-    /* Calculate checksum - include the entire message except the checksum field */
-    msg->checksum = 0; /* Reset checksum field before calculation */
-    
-    /* Calculate checksum for the entire message (header + data) except checksum field */
-    msg->checksum = spm_xp_crc32(msg, sizeof(spm_xp_message_t) + size - sizeof(uint32_t));
-    
+
+    /* Copy header (with checksum==0) into calc_buf */
+    memcpy(calc_buf, &header, sizeof(spm_xp_message_t));
+    /* Copy data into calc_buf (contiguous) */
+    memcpy(calc_buf + sizeof(spm_xp_message_t), data, size);
+
+    /* Calculate checksum over header+data excluding checksum field */
+    /* checksum field is the last 4 bytes of header (uint32_t checksum) - we zeroed it above */
+    uint32_t crc = spm_xp_crc32(calc_buf, calc_len - sizeof(uint32_t));
+    free(calc_buf);
+    header.checksum = crc;
+
     /* For debugging: print the checksum value */
-    printf("Writing message: type=%u, size=%zu, checksum=0x%08x, write_pos=%" PRIu64 "\n",
-           type, size, msg->checksum, write_pos);
-    
+    printf("Writing message: type=%u, size=%zu, checksum=0x%08x, write_pos=%" PRIu64 ", target_pos=%" PRIu64 "\n",
+           type, size, header.checksum, write_pos, target_pos);
+
+    /* Now copy header+data into ring buffer at target_pos, handling wrap for data portion */
+    uint8_t* dest = handle->data_area + target_pos;
+    /* If header fits contiguously with entire message */
+    if (target_pos + sizeof(spm_xp_message_t) + size <= data_size) {
+        /* contiguous write */
+        memcpy(dest, &header, sizeof(spm_xp_message_t));
+        memcpy(dest + sizeof(spm_xp_message_t), data, size);
+    } else {
+        /*
+         * Header will fit (we ensured header fits), but data may wrap.
+         * Copy header first (fits), then copy first_part and second_part of data.
+         */
+        size_t first_part = data_size - (target_pos + sizeof(spm_xp_message_t));
+        memcpy(dest, &header, sizeof(spm_xp_message_t));
+        if (first_part > 0) {
+            memcpy(dest + sizeof(spm_xp_message_t), data, first_part);
+        }
+        size_t second_part = size - first_part;
+        if (second_part > 0) {
+            memcpy(handle->data_area, (const uint8_t*)data + first_part, second_part);
+        }
+    }
+
     /* Update write position with alignment */
     uint64_t aligned_size = (total_msg_size + 7) & ~7; /* 8-byte alignment */
     printf("Total message size: %zu, aligned size: %" PRIu64 "\n", total_msg_size, aligned_size);
-    
-    /* Debug: print detailed position information before update */
-    printf("Position debug: write_pos=%" PRIu64 ", aligned_size=%" PRIu64 ", data_size=%" PRIu64 "\n",
-           write_pos, aligned_size, data_size);
-    
-    handle->header->write_pos = (write_pos + aligned_size) % data_size;
-    
+
+    handle->header->write_pos = (target_pos + aligned_size) % data_size;
+
     /* Debug: print position information */
     printf("Write position updated from %" PRIu64 " to %" PRIu64 "\n", write_pos, handle->header->write_pos);
     handle->header->item_count++;
     handle->header->total_writes++;
     handle->header->last_write_time = get_timestamp_us_internal();
-    
+
     /* Signal data available */
     SetEvent(handle->data_event);
-    
+
     ReleaseMutex(handle->mutex);
     return SPM_XP_SUCCESS;
 }
@@ -580,34 +580,38 @@ spm_xp_error_t spm_xp_shm_read(spm_xp_shm_handle_t* handle, uint32_t* type, void
     
     /* Verify checksum - use the same method as producer */
     uint32_t stored_checksum = msg->checksum;
-    
-    /* Temporarily set checksum to 0 for calculation */
-    msg->checksum = 0;
-    
-    /* Calculate checksum safely - handle wrapped messages */
-    uint32_t calculated_checksum;
+
+    /* Build a contiguous buffer containing header (with checksum zeroed) + data for calculation */
+    size_t calc_len = sizeof(spm_xp_message_t) + msg->size;
+    uint8_t* calc_buf = (uint8_t*)malloc(calc_len);
+    if (!calc_buf) {
+        ReleaseMutex(handle->mutex);
+        return SPM_XP_ERROR_OUT_OF_MEMORY;
+    }
+
+    /* Make a local copy of header and zero checksum */
+    spm_xp_message_t local_hdr = *msg;
+    local_hdr.checksum = 0;
+    memcpy(calc_buf, &local_hdr, sizeof(spm_xp_message_t));
+
     if (consumer_read_pos + sizeof(spm_xp_message_t) + msg->size <= data_size) {
         /* Simple case: message is contiguous */
-        calculated_checksum = spm_xp_crc32(msg, sizeof(spm_xp_message_t) + msg->size - sizeof(uint32_t));
+        memcpy(calc_buf + sizeof(spm_xp_message_t), msg->data, msg->size);
     } else {
-        /* Complex case: message wraps around buffer boundary */
+        /* Complex case: data wraps around buffer boundary */
         size_t first_part = data_size - (consumer_read_pos + sizeof(spm_xp_message_t));
         size_t second_part = msg->size - first_part;
-        
-        /* Calculate checksum for first part (header + first part of data) */
-        calculated_checksum = spm_xp_crc32(msg, sizeof(spm_xp_message_t) + first_part - sizeof(uint32_t));
-        
-        /* Calculate checksum for second part and combine */
+        if (first_part > 0) {
+            memcpy(calc_buf + sizeof(spm_xp_message_t), msg->data, first_part);
+        }
         if (second_part > 0) {
-            uint32_t second_checksum = spm_xp_crc32(handle->data_area, second_part);
-            /* Combine checksums - this is a simple approach, may need refinement */
-            calculated_checksum ^= second_checksum;
+            memcpy(calc_buf + sizeof(spm_xp_message_t) + first_part, handle->data_area, second_part);
         }
     }
-    
-    /* Restore the original checksum */
-    msg->checksum = stored_checksum;
-    
+
+    uint32_t calculated_checksum = spm_xp_crc32(calc_buf, calc_len - sizeof(uint32_t));
+    free(calc_buf);
+
     if (calculated_checksum != stored_checksum) {
         /* For debugging: print the checksum values */
         printf("Checksum mismatch: calculated=0x%08x, stored=0x%08x, size=%u\n",
@@ -615,7 +619,7 @@ spm_xp_error_t spm_xp_shm_read(spm_xp_shm_handle_t* handle, uint32_t* type, void
         printf("Message type: %u, timestamp: %" PRIu64 ", sequence: %" PRIu64 "\n",
                msg->type, msg->timestamp, msg->sequence);
         printf("Consumer read pos: %" PRIu64 ", Write pos: %" PRIu64 "\n", consumer_read_pos, write_pos);
-        
+
         /* Additional debugging: check if message is properly aligned */
         printf("Message alignment check:\n");
         printf("  Message address: %p\n", (void*)msg);
@@ -623,7 +627,7 @@ spm_xp_error_t spm_xp_shm_read(spm_xp_shm_handle_t* handle, uint32_t* type, void
         printf("  Message size: %u\n", msg->size);
         printf("  Total with header: %zu\n", sizeof(spm_xp_message_t) + msg->size);
         printf("  Aligned size: %" PRIu64 "\n", aligned_size);
-        
+
         ReleaseMutex(handle->mutex);
         return SPM_XP_ERROR_CORRUPTED;
     }
@@ -777,30 +781,36 @@ spm_xp_error_t spm_xp_shm_peek(
     /* Temporarily set checksum to 0 for calculation */
     msg->checksum = 0;
     
-    /* Calculate checksum safely - handle wrapped messages */
-    uint32_t calculated_checksum;
+    /* Build a contiguous buffer containing header (with checksum zeroed) + data for calculation */
+    size_t calc_len = sizeof(spm_xp_message_t) + msg->size;
+    uint8_t* calc_buf = (uint8_t*)malloc(calc_len);
+    if (!calc_buf) {
+        ReleaseMutex(handle->mutex);
+        return SPM_XP_ERROR_OUT_OF_MEMORY;
+    }
+
+    spm_xp_message_t local_hdr = *msg;
+    local_hdr.checksum = 0;
+    memcpy(calc_buf, &local_hdr, sizeof(spm_xp_message_t));
+
     if (consumer_read_pos + sizeof(spm_xp_message_t) + msg->size <= data_size) {
         /* Simple case: message is contiguous */
-        calculated_checksum = spm_xp_crc32(msg, sizeof(spm_xp_message_t) + msg->size - sizeof(uint32_t));
+        memcpy(calc_buf + sizeof(spm_xp_message_t), msg->data, msg->size);
     } else {
-        /* Complex case: message wraps around buffer boundary */
+        /* Complex case: data wraps around buffer boundary */
         size_t first_part = data_size - (consumer_read_pos + sizeof(spm_xp_message_t));
         size_t second_part = msg->size - first_part;
-        
-        /* Calculate checksum for first part (header + first part of data) */
-        calculated_checksum = spm_xp_crc32(msg, sizeof(spm_xp_message_t) + first_part - sizeof(uint32_t));
-        
-        /* Calculate checksum for second part and combine */
+        if (first_part > 0) {
+            memcpy(calc_buf + sizeof(spm_xp_message_t), msg->data, first_part);
+        }
         if (second_part > 0) {
-            uint32_t second_checksum = spm_xp_crc32(handle->data_area, second_part);
-            /* Combine checksums - this is a simple approach, may need refinement */
-            calculated_checksum ^= second_checksum;
+            memcpy(calc_buf + sizeof(spm_xp_message_t) + first_part, handle->data_area, second_part);
         }
     }
-    
-    /* Restore the original checksum */
-    msg->checksum = stored_checksum;
-    
+
+    uint32_t calculated_checksum = spm_xp_crc32(calc_buf, calc_len - sizeof(uint32_t));
+    free(calc_buf);
+
     if (calculated_checksum != stored_checksum) {
         /* For debugging: print the checksum values */
         printf("Peek checksum mismatch: calculated=0x%08x, stored=0x%08x, size=%u\n",
@@ -1069,9 +1079,21 @@ spm_xp_error_t spm_xp_shm_get_stats(spm_xp_shm_handle_t* handle, uint64_t* messa
     if (messages_written) *messages_written = handle->header->total_writes;
     if (messages_read) *messages_read = handle->header->total_reads;
     if (buffer_usage_percent) {
-        /* Simple calculation - in a full implementation this would be more accurate */
-        uint64_t used = handle->header->write_pos - handle->header->read_pos;
-        *buffer_usage_percent = (uint32_t)((used * 100) / handle->header->data_size);
+        /* Correctly calculate used bytes in ring buffer considering wrap */
+        uint64_t write_pos = handle->header->write_pos;
+        uint64_t read_pos = handle->header->read_pos;
+        uint64_t data_size = handle->header->data_size;
+        uint64_t used;
+        if (write_pos >= read_pos) {
+            used = write_pos - read_pos;
+        } else {
+            used = data_size - (read_pos - write_pos);
+        }
+        if (data_size == 0) {
+            *buffer_usage_percent = 0;
+        } else {
+            *buffer_usage_percent = (uint32_t)((used * 100) / data_size);
+        }
     }
     if (active_consumers) *active_consumers = handle->header->active_consumers;
     
