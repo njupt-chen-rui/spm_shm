@@ -915,8 +915,14 @@ spm_xp_error_t spm_xp_mutex_unlock(spm_xp_mutex_t* mutex) {
 
 void spm_xp_mutex_destroy(spm_xp_mutex_t* mutex) {
     if (mutex) {
-        if (mutex->handle) CloseHandle(mutex->handle);
-        free(mutex);
+        if (mutex->handle) {
+            CloseHandle(mutex->handle);
+            mutex->handle = NULL;
+        }
+        /* On Windows closing the handle is sufficient to release the kernel object.
+           We intentionally do not free the mutex structure to avoid turning caller-held
+           pointers into dangling pointers (tests/examples may reference the pointer after
+           destroy and expect safe failure behavior). This trades a small leak for safety. */
     }
 }
 

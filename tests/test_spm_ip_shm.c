@@ -1057,6 +1057,98 @@ static void test_spm_ip_mutex_unlock_cases(void) {
     assert(rc == SPM_IP_SUCCESS && mgr == NULL);
 }
 
+/* 新增测试：两个进程间互斥锁行为
+   目的：
+   - 父进程创建并持有互斥锁
+   - 子进程尝试立即获取互斥锁（应失败）
+   - 父进程释放后，子进程应能获取互斥锁
+   实现：
+   - POSIX 使用 fork() 创建子进程
+   - Windows 平台在此测试中直接跳过（跨进程创建测试需独立可执行体，复杂度较高）
+*/
+static void test_spm_ip_mutex_interprocess(void) {
+    const char* name = "test_mutex_interprocess";
+    spm_ip_shm_mgr_t* mgr = NULL;
+    spm_ip_error_t rc = spm_ip_create_shm(&mgr, name, 1024);
+    assert(rc == SPM_IP_SUCCESS && mgr != NULL);
+
+    spm_ip_mutex_t* mutex = NULL;
+    rc = spm_ip_named_mutex_create(mgr, "inter_mutex", &mutex);
+    assert(rc == SPM_IP_SUCCESS && mutex != NULL);
+
+#if defined(_WIN32) || defined(_WIN64)
+    /* 在 Windows 上跳过此进程级互斥测试（需要单独可执行的子进程实现） */
+    if (mutex) spm_xp_mutex_destroy((spm_xp_mutex_t*)mutex);
+    rc = spm_ip_destroy_shm(&mgr, name);
+    assert(rc == SPM_IP_SUCCESS && mgr == NULL);
+    return;
+#else
+    /* 父进程先获取锁，然后 fork 子进程；子进程立即尝试 trylock 应失败 */
+    rc = spm_ip_mutex_lock(mutex);
+    assert(rc == SPM_IP_SUCCESS);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        /* 清理并断言失败 */
+        spm_xp_mutex_destroy((spm_xp_mutex_t*)mutex);
+        rc = spm_ip_destroy_shm(&mgr, name);
+        assert(0 && "fork failed");
+    } else if (pid == 0) {
+        /* 子进程：打开共享内存并查找互斥锁 */
+        spm_ip_shm_mgr_t* child_mgr = NULL;
+        spm_ip_error_t crc = spm_ip_open_shm(&child_mgr, name);
+        if (crc != SPM_IP_SUCCESS || !child_mgr) exit(0);
+
+        spm_ip_mutex_t* child_mutex = NULL;
+        crc = spm_ip_named_mutex_find(child_mgr, "inter_mutex", &child_mutex);
+        if (crc != SPM_IP_SUCCESS || !child_mutex) {
+            spm_ip_delete_shm_mgr(&child_mgr);
+            exit(0);
+        }
+
+        /* 立即尝试获取锁（非阻塞），应失败，因为父进程持有锁 */
+        spm_xp_error_t tryrc = spm_xp_mutex_trylock((spm_xp_mutex_t*)child_mutex);
+        if (tryrc == SPM_XP_SUCCESS) {
+            /* 不该发生，释放并退出失败 */
+            spm_xp_mutex_unlock((spm_xp_mutex_t*)child_mutex);
+            spm_xp_mutex_destroy((spm_xp_mutex_t*)child_mutex);
+            spm_ip_delete_shm_mgr(&child_mgr);
+            exit(0);
+        }
+
+        /* 等待父进程释放（父进程会在 ~1s 后释放），然后再次尝试获取锁 */
+        sleep(2);
+        tryrc = spm_xp_mutex_trylock((spm_xp_mutex_t*)child_mutex);
+        if (tryrc != SPM_XP_SUCCESS) {
+            spm_xp_mutex_destroy((spm_xp_mutex_t*)child_mutex);
+            spm_ip_delete_shm_mgr(&child_mgr);
+            exit(0);
+        }
+
+        /* 成功获取后释放并退出成功 */
+        spm_xp_mutex_unlock((spm_xp_mutex_t*)child_mutex);
+        spm_xp_mutex_destroy((spm_xp_mutex_t*)child_mutex);
+        spm_ip_delete_shm_mgr(&child_mgr);
+        exit(1);
+    } else {
+        /* 父进程：保持锁一段时间后释放，等待子进程结果 */
+        sleep(1);
+        rc = spm_ip_mutex_unlock(mutex);
+        assert(rc == SPM_IP_SUCCESS);
+
+        int status = 0;
+        waitpid(pid, &status, 0);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 1);
+
+        /* 清理 */
+        if (mutex) spm_xp_mutex_destroy((spm_xp_mutex_t*)mutex);
+        rc = spm_ip_destroy_shm(&mgr, name);
+        assert(rc == SPM_IP_SUCCESS && mgr == NULL);
+    }
+#endif
+}
+
 static void test_spm_ip_named_condition_create(void) {
     /* 目的：
        - 创建同名条件变量（第二次创建应失败）
@@ -1260,6 +1352,7 @@ int main(void) {
     test_spm_ip_named_mutex_find();
     test_spm_ip_mutex_lock_cases();
     test_spm_ip_mutex_unlock_cases();
+    test_spm_ip_mutex_interprocess();
 
     /* 新增：条件变量相关测试 */
     test_spm_ip_named_condition_create();

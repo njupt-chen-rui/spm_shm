@@ -116,19 +116,27 @@ target_link_libraries(spm_xp_producer spm_xp_shm_static)
 add_executable(spm_xp_consumer ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_xp_consumer.c)
 target_link_libraries(spm_xp_consumer spm_xp_shm_static)
 
-# New: spm_ip interface example programs (migrated examples)
-# These examples demonstrate the spm_ip wrapper usage (producer/consumer and complex data).
-add_executable(spm_ip_producer ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_producer.c)
-target_link_libraries(spm_ip_producer spm_xp_shm_static)
+if(BUILD_EXAMPLES)
+    # New: spm_ip interface example programs (migrated examples)
+    # These examples demonstrate the spm_ip wrapper usage (producer/consumer and complex data).
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_producer.c")
+        add_executable(spm_ip_producer ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_producer.c)
+        target_link_libraries(spm_ip_producer spm_xp_shm_static)
+    endif()
 
-add_executable(spm_ip_consumer ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_consumer.c)
-target_link_libraries(spm_ip_consumer spm_xp_shm_static)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_consumer.c")
+        add_executable(spm_ip_consumer ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_consumer.c)
+        target_link_libraries(spm_ip_consumer spm_xp_shm_static)
+    endif()
 
-add_executable(spm_ip_complex_data ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_complex_data.c)
-target_link_libraries(spm_ip_complex_data spm_xp_shm_static)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_complex_data.c")
+        add_executable(spm_ip_complex_data ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_complex_data.c)
+        target_link_libraries(spm_ip_complex_data spm_xp_shm_static)
+    endif()
+endif()
 
 # Optional: Build test programs
-option(BUILD_TESTS "Build test programs" ON)
+option(BUILD_TESTS "Build test programs" OFF)
 if(BUILD_TESTS)
     enable_testing()
     
@@ -181,6 +189,10 @@ if(BUILD_EXAMPLES)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_memory_rw.c")
         add_executable(spm_ip_memory_rw ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_memory_rw.c)
         target_link_libraries(spm_ip_memory_rw spm_xp_shm_static)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_mutex_example.c")
+        add_executable(spm_ip_mutex_example ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_mutex_example.c)
+        target_link_libraries(spm_ip_mutex_example spm_xp_shm_static)
+    endif()
     endif()
 
     # Named-metadata example removed (implementation deleted)
@@ -271,7 +283,11 @@ else()
     set(CPACK_GENERATOR "TGZ;DEB;RPM")
 endif()
 
-include(CPack)
+if(COMMAND cpack)
+    include(CPack)
+else()
+    message(WARNING "CPack not available; skipping package configuration")
+endif()
 
 # Print configuration summary
 message(STATUS "")

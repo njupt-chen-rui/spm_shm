@@ -104,43 +104,88 @@ SPM_IP_API spm_ip_error_t spm_ip_create_shm(spm_ip_shm_mgr_t** shm_mgr, const ch
     if (!*shm_mgr) {
         return SPM_IP_FAILED;
     }
+    /* Error/result variable used across this function */
+    spm_xp_error_t err;
     
-    /* Create shared memory */
-    spm_xp_error_t err = spm_xp_shm_create(&(*shm_mgr)->shm_handle, name, size, SPM_XP_FLAG_CREATE_NEW);
-    if (err != SPM_XP_SUCCESS) {
-        free(*shm_mgr);
-        *shm_mgr = NULL;
-        return SPM_IP_FAILED;
+    /* Ensure the data area is large enough to hold the shared metadata header.
+     * The metadata lives at the start of the data area and has a fixed size
+     * based on spm_ip_shared_metadata_t. If the requested 'size' is smaller
+     * than that, increase it so we don't later overwrite mapped memory.
+     */
+    {
+        size_t required_meta = sizeof(spm_ip_shared_metadata_t);
+        size_t adjusted_size = (size < required_meta) ? required_meta : size;
+
+        /* Create shared memory. If an object already exists from a previous run,
+         * attempt to unlink it and retry once. This helps CI/dev environments
+         * where leftover /dev/shm objects cause CREATE_NEW to fail.
+         */
+        spm_xp_error_t err;
+        err = spm_xp_shm_create(&(*shm_mgr)->shm_handle, name, adjusted_size, SPM_XP_FLAG_CREATE_NEW);
+        if (err == SPM_XP_ERROR_ALREADY_EXISTS) {
+            printf("DEBUG IP: Shared memory '%s' already exists; attempting unlink and retry\n", name);
+            fflush(stdout);
+            spm_xp_shm_unlink(name);
+            /* Retry create once */
+            err = spm_xp_shm_create(&(*shm_mgr)->shm_handle, name, adjusted_size, SPM_XP_FLAG_CREATE_NEW);
+        }
+        if (err != SPM_XP_SUCCESS) {
+            free(*shm_mgr);
+            *shm_mgr = NULL;
+            return SPM_IP_FAILED;
+        }
+
+        /* Initialize manager */
+        (*shm_mgr)->total_size = adjusted_size;
+        (*shm_mgr)->used_size = 0;
+        /* store the shared memory name for building sync object names */
+        strncpy((*shm_mgr)->shm_name, name, sizeof((*shm_mgr)->shm_name) - 1);
+        (*shm_mgr)->shm_name[sizeof((*shm_mgr)->shm_name) - 1] = '\0';
     }
-    
-    /* Initialize manager */
-    (*shm_mgr)->total_size = size;
-    (*shm_mgr)->used_size = 0;
-    /* store the shared memory name for building sync object names */
-    strncpy((*shm_mgr)->shm_name, name, sizeof((*shm_mgr)->shm_name) - 1);
-    (*shm_mgr)->shm_name[sizeof((*shm_mgr)->shm_name) - 1] = '\0';
     
     spm_ip_init_shm_mgr(*shm_mgr);
 
     /* Initialize shared metadata inside the shared memory so other processes can see named allocations.
      * We place the metadata at the start of the shared memory region.
+     *
+     * IMPORTANT: validate that the data area is large enough to hold the metadata structure.
+     * If it's not, fail safely to avoid writing past the mapped region (which would cause
+     * a segmentation fault).
      */
     {
-        spm_ip_shared_metadata_t* meta = spm_ip_get_shared_metadata(*shm_mgr);
-        if (meta) {
-            /* magic value 'SHMG' */
-            const uint32_t SHM_META_MAGIC = 0x53484D47;
-            if (meta->magic != SHM_META_MAGIC) {
-                /* fresh initialization */
-                memset(meta, 0, sizeof(*meta));
-                meta->magic = SHM_META_MAGIC;
-                meta->version = 1;
-                meta->total_size = size;
-                meta->used_size = 0;
-            }
-            /* mirror used_size into manager */
-            (*shm_mgr)->used_size = meta->used_size;
+        size_t data_area_size = 0;
+        uint8_t* data_area = (uint8_t*)spm_xp_shm_get_ptr((*shm_mgr)->shm_handle, &data_area_size);
+        if (!data_area) {
+            /* Unable to get data area - clean up and fail */
+            spm_xp_shm_close((*shm_mgr)->shm_handle);
+            free(*shm_mgr);
+            *shm_mgr = NULL;
+            return SPM_IP_FAILED;
         }
+
+        if (data_area_size < sizeof(spm_ip_shared_metadata_t)) {
+            /* Data area too small to hold metadata - fail safely */
+            printf("ERROR IP: Shared memory data area (%zu bytes) is too small for metadata (%zu bytes)\n",
+                   data_area_size, sizeof(spm_ip_shared_metadata_t));
+            spm_xp_shm_close((*shm_mgr)->shm_handle);
+            free(*shm_mgr);
+            *shm_mgr = NULL;
+            return SPM_IP_FAILED;
+        }
+
+        spm_ip_shared_metadata_t* meta = (spm_ip_shared_metadata_t*)data_area;
+        const uint32_t SHM_META_MAGIC = 0x53484D47;
+        if (meta->magic != SHM_META_MAGIC) {
+            /* fresh initialization */
+            memset(meta, 0, sizeof(*meta));
+            meta->magic = SHM_META_MAGIC;
+            meta->version = 1;
+            /* Mirror configured size (may have been adjusted to ensure metadata fits) */
+            meta->total_size = (*shm_mgr)->total_size;
+            meta->used_size = 0;
+        }
+        /* mirror used_size into manager */
+        (*shm_mgr)->used_size = meta->used_size;
     }
     
     /* Create mutex for synchronization */
@@ -186,20 +231,36 @@ SPM_IP_API spm_ip_error_t spm_ip_open_shm(spm_ip_shm_mgr_t** shm_mgr, const char
 
     /* Map and validate shared metadata stored in the shared memory */
     {
-        spm_ip_shared_metadata_t* meta = spm_ip_get_shared_metadata(*shm_mgr);
-        const uint32_t SHM_META_MAGIC = 0x53484D47;
-        if (meta) {
-            if (meta->magic != SHM_META_MAGIC) {
-                /* If metadata is missing or corrupt, initialize it conservatively */
-                memset(meta, 0, sizeof(*meta));
-                meta->magic = SHM_META_MAGIC;
-                meta->version = 1;
-                meta->total_size = (*shm_mgr)->total_size;
-                meta->used_size = 0;
-            }
-            /* mirror used_size into manager */
-            (*shm_mgr)->used_size = meta->used_size;
+        size_t data_area_size = 0;
+        uint8_t* data_area = (uint8_t*)spm_xp_shm_get_ptr((*shm_mgr)->shm_handle, &data_area_size);
+        if (!data_area) {
+            spm_xp_shm_close((*shm_mgr)->shm_handle);
+            free(*shm_mgr);
+            *shm_mgr = NULL;
+            return SPM_IP_FAILED;
         }
+
+        if (data_area_size < sizeof(spm_ip_shared_metadata_t)) {
+            printf("ERROR IP: Shared memory data area (%zu bytes) is too small for metadata (%zu bytes)\n",
+                   data_area_size, sizeof(spm_ip_shared_metadata_t));
+            spm_xp_shm_close((*shm_mgr)->shm_handle);
+            free(*shm_mgr);
+            *shm_mgr = NULL;
+            return SPM_IP_FAILED;
+        }
+
+        spm_ip_shared_metadata_t* meta = (spm_ip_shared_metadata_t*)data_area;
+        const uint32_t SHM_META_MAGIC = 0x53484D47;
+        if (meta->magic != SHM_META_MAGIC) {
+            /* If metadata is missing or corrupt, initialize it conservatively */
+            memset(meta, 0, sizeof(*meta));
+            meta->magic = SHM_META_MAGIC;
+            meta->version = 1;
+            meta->total_size = (*shm_mgr)->total_size;
+            meta->used_size = 0;
+        }
+        /* mirror used_size into manager */
+        (*shm_mgr)->used_size = meta->used_size;
     }
     
     /* Open mutex for synchronization */

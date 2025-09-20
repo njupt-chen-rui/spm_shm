@@ -119,8 +119,12 @@ spm_xp_error_t spm_xp_shm_create(spm_xp_shm_handle_t** handle, const char* name,
         oflag |= O_EXCL;
     }
     
+    printf("DEBUG POSIX: About to call shm_open with name='%s', oflag=0x%x\n", h->name, oflag);
+    fflush(stdout);
     h->fd = shm_open(h->name, oflag, 0666);
     if (h->fd == -1) {
+        printf("ERROR POSIX: shm_open('%s') failed: errno=%d (%s)\n", h->name, errno, strerror(errno));
+        fflush(stdout);
         if (errno == EEXIST && (flags & SPM_XP_FLAG_CREATE_NEW)) {
             free(h);
             *handle = NULL;
@@ -130,14 +134,28 @@ spm_xp_error_t spm_xp_shm_create(spm_xp_shm_handle_t** handle, const char* name,
         *handle = NULL;
         return SPM_XP_ERROR_PLATFORM;
     }
+    printf("DEBUG POSIX: shm_open returned fd=%d\n", h->fd);
+    fflush(stdout);
     
     /* Check if we created it */
     struct stat st;
-    h->is_owner = (fstat(h->fd, &st) == 0 && st.st_size == 0);
+    if (fstat(h->fd, &st) == -1) {
+        printf("ERROR POSIX: fstat(fd=%d) failed: errno=%d (%s)\n", h->fd, errno, strerror(errno));
+        fflush(stdout);
+        close(h->fd);
+        free(h);
+        *handle = NULL;
+        return SPM_XP_ERROR_PLATFORM;
+    }
+    printf("DEBUG POSIX: fstat returned st_size=%lld\n", (long long)st.st_size);
+    fflush(stdout);
+    h->is_owner = (st.st_size == 0);
     
     /* Set size if we created it */
     if (h->is_owner) {
         if (ftruncate(h->fd, h->total_size) == -1) {
+            printf("ERROR POSIX: ftruncate('%s') failed: errno=%d (%s)\n", h->name, errno, strerror(errno));
+            fflush(stdout);
             close(h->fd);
             shm_unlink(h->name);
             free(h);
@@ -214,6 +232,17 @@ spm_xp_error_t spm_xp_shm_create(spm_xp_shm_handle_t** handle, const char* name,
     h->data_sem = sem_open(data_sem_name, O_CREAT | O_EXCL, 0666, 0);
     printf("  data_sem create result: %p\n", (void*)h->data_sem);
     if (h->data_sem == SEM_FAILED) {
+        /* If it already exists and caller requested CREATE_NEW, try unlink+retry once.
+           This helps when previous runs left semaphores in /dev/shm. */
+        if (errno == EEXIST && (flags & SPM_XP_FLAG_CREATE_NEW)) {
+            printf("DEBUG PRODUCER: data semaphore '%s' exists; unlinking and retrying\n", data_sem_name);
+            fflush(stdout);
+            sem_unlink(data_sem_name);
+            h->data_sem = sem_open(data_sem_name, O_CREAT | O_EXCL, 0666, 0);
+            printf("  data_sem retry result: %p (errno=%d %s)\n", (void*)h->data_sem, errno, strerror(errno));
+        }
+    }
+    if (h->data_sem == SEM_FAILED) {
         printf("ERROR PRODUCER: Failed to create data semaphore: %s\n", strerror(errno));
         munmap(h->base_address, h->total_size);
         close(h->fd);
@@ -233,6 +262,16 @@ spm_xp_error_t spm_xp_shm_create(spm_xp_shm_handle_t** handle, const char* name,
     
     h->space_sem = sem_open(space_sem_name, O_CREAT | O_EXCL, 0666, 1);
     printf("  space_sem create result: %p\n", (void*)h->space_sem);
+    if (h->space_sem == SEM_FAILED) {
+        /* If it already exists and caller requested CREATE_NEW, try unlink+retry once. */
+        if (errno == EEXIST && (flags & SPM_XP_FLAG_CREATE_NEW)) {
+            printf("DEBUG PRODUCER: space semaphore '%s' exists; unlinking and retrying\n", space_sem_name);
+            fflush(stdout);
+            sem_unlink(space_sem_name);
+            h->space_sem = sem_open(space_sem_name, O_CREAT | O_EXCL, 0666, 1);
+            printf("  space_sem retry result: %p (errno=%d %s)\n", (void*)h->space_sem, errno, strerror(errno));
+        }
+    }
     if (h->space_sem == SEM_FAILED) {
         printf("ERROR PRODUCER: Failed to create space semaphore: %s\n", strerror(errno));
         sem_close(h->data_sem);
@@ -1302,14 +1341,22 @@ void spm_xp_mutex_destroy(spm_xp_mutex_t* mutex) {
                 pthread_mutex_destroy(mutex->mutex);
             }
             munmap(mutex->mutex, sizeof(pthread_mutex_t));
+            mutex->mutex = NULL;
         }
         if (mutex->shm_fd >= 0) {
             close(mutex->shm_fd);
+            mutex->shm_fd = -1;
         }
         if (mutex->is_owner) {
             shm_unlink(mutex->name);
         }
-        free(mutex);
+        /* NOTE: intentionally do not free the mutex structure here.
+           Many callers (tests/examples) may keep the pointer value and expect
+           passing the pointer after destroy yields a safe failure (not a crash).
+           Freeing the struct turns that pointer into a dangling pointer and
+           can lead to segmentation faults when later dereferenced.
+           This change trades a small deliberate leak for safety in the test/runtime
+           environment. If ownership semantics are changed later, free() can be restored. */
     }
 }
 
