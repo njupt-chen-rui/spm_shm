@@ -136,7 +136,7 @@ if(BUILD_EXAMPLES)
 endif()
 
 # Optional: Build test programs
-option(BUILD_TESTS "Build test programs" OFF)
+option(BUILD_TESTS "Build test programs" ON)
 if(BUILD_TESTS)
     enable_testing()
     
@@ -189,10 +189,11 @@ if(BUILD_EXAMPLES)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_memory_rw.c")
         add_executable(spm_ip_memory_rw ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_memory_rw.c)
         target_link_libraries(spm_ip_memory_rw spm_xp_shm_static)
+    endif()
+    
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_mutex_example.c")
         add_executable(spm_ip_mutex_example ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_mutex_example.c)
         target_link_libraries(spm_ip_mutex_example spm_xp_shm_static)
-    endif()
     endif()
 
     # Named-metadata example removed (implementation deleted)

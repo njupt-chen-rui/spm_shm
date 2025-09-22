@@ -126,7 +126,7 @@ static int write_test_data(spm_ip_shm_mgr_t* mgr, int count) {
 
         if (data_mutex) spm_ip_mutex_unlock(data_mutex);
 
-        printf("  ✓ Written entry #%u at slot %u\n", data.id, write_idx);
+        printf("  [o] Written entry #%u at slot %u\n", data.id, write_idx);
     }
 
     return 0;
@@ -234,7 +234,7 @@ static int clear_all_data(spm_ip_shm_mgr_t* mgr) {
         return -1;
     }
 
-    printf("  ✓ Named buffer '%s' deallocated\n", NAMED_BUFFER_NAME);
+    printf("  [o] Named buffer '%s' deallocated\n", NAMED_BUFFER_NAME);
     return 0;
 }
 
@@ -312,10 +312,16 @@ int main(int argc, char* argv[]) {
         printf("\n");
     }
 
-    if (spm_ip_delete_shm_mgr(&mgr) != SPM_IP_SUCCESS) {
-        fprintf(stderr, "Warning: failed to delete shm manager\n");
+    // Only delete the manager if we're not doing a write operation
+    // This ensures the shared memory remains available for subsequent read/list operations
+    if (write_count == 0) {
+        if (spm_ip_delete_shm_mgr(&mgr) != SPM_IP_SUCCESS) {
+            fprintf(stderr, "Warning: failed to delete shm manager\n");
+        } else {
+            printf("Shm manager resources released\n");
+        }
     } else {
-        printf("Shm manager resources released\n");
+        printf("Keeping shared memory for subsequent operations\n");
     }
 
     return 0;

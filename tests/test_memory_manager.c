@@ -30,9 +30,9 @@ static int g_tests_total = 0;
         g_tests_total++; \
         if (condition) { \
             g_tests_passed++; \
-            printf("  ✓ %s\n", message); \
+            printf("  [o] %s\n", message); \
         } else { \
-            printf("  ✗ %s\n", message); \
+            printf("  [x] %s\n", message); \
             printf("    Failed at %s:%d\n", __FILE__, __LINE__); \
         } \
     } while(0)
@@ -42,9 +42,9 @@ static int g_tests_total = 0;
         g_tests_total++; \
         if ((expected) == (actual)) { \
             g_tests_passed++; \
-            printf("  ✓ %s\n", message); \
+            printf("  [o] %s\n", message); \
         } else { \
-            printf("  ✗ %s\n", message); \
+            printf("  [x] %s\n", message); \
             printf("    Expected: %lld, Actual: %lld\n", (long long)(expected), (long long)(actual)); \
             printf("    Failed at %s:%d\n", __FILE__, __LINE__); \
         } \

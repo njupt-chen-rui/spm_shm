@@ -4,10 +4,13 @@
 #include <assert.h>
 #include <string.h>
 #include <stdbool.h>
+#include <stdlib.h>
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <unistd.h>
+#include <sys/wait.h>
 #endif
 
 /* 本文件新增若干单元测试，风格与原文件一致，使用 assert 进行断言。
