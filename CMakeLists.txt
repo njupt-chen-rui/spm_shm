@@ -169,6 +169,27 @@ if(BUILD_TESTS)
         add_test(NAME SpmIpShmTest COMMAND $<TARGET_FILE:spm_ip_test>)
     endif()
 
+    # Add expansion basic tests
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expansion_basic.c")
+        add_executable(spm_xp_test_expansion_basic ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expansion_basic.c)
+        target_link_libraries(spm_xp_test_expansion_basic spm_xp_shm_static)
+        add_test(NAME ExpansionBasicTest COMMAND $<TARGET_FILE:spm_xp_test_expansion_basic>)
+    endif()
+
+    # Add expansion boundary tests
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expansion_boundary.c")
+        add_executable(spm_xp_test_expansion_boundary ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expansion_boundary.c)
+        target_link_libraries(spm_xp_test_expansion_boundary spm_xp_shm_static)
+        add_test(NAME ExpansionBoundaryTest COMMAND $<TARGET_FILE:spm_xp_test_expansion_boundary>)
+    endif()
+
+    # Add expansion concurrent tests
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expansion_concurrent.c")
+        add_executable(spm_xp_test_expansion_concurrent ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expansion_concurrent.c)
+        target_link_libraries(spm_xp_test_expansion_concurrent spm_xp_shm_static)
+        add_test(NAME ExpansionConcurrentTest COMMAND $<TARGET_FILE:spm_xp_test_expansion_concurrent>)
+    endif()
+
     # Add producer-consumer test
     # Use platform-specific invocation to avoid using shell background (&) which breaks on Windows/multi-config.
     if(WIN32)
@@ -227,6 +248,21 @@ endif()
 
 if(TARGET spm_xp_test_suite)
     install(TARGETS spm_xp_test_suite
+            RUNTIME DESTINATION bin/tests)
+endif()
+
+if(TARGET spm_xp_test_expansion_basic)
+    install(TARGETS spm_xp_test_expansion_basic
+            RUNTIME DESTINATION bin/tests)
+endif()
+
+if(TARGET spm_xp_test_expansion_boundary)
+    install(TARGETS spm_xp_test_expansion_boundary
+            RUNTIME DESTINATION bin/tests)
+endif()
+
+if(TARGET spm_xp_test_expansion_concurrent)
+    install(TARGETS spm_xp_test_expansion_concurrent
             RUNTIME DESTINATION bin/tests)
 endif()
 

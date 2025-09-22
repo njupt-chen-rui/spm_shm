@@ -1,6 +1,6 @@
 /**
  * @file test_expansion_concurrent.c
- * @brief 并发扩容测试算例
+ * @brief Concurrent expansion test cases
  */
 
 #include <stdio.h>
@@ -13,28 +13,22 @@
 #include <process.h>
 #include <windows.h>
 #define getpid _getpid
-/* Windows线程相关定义 */
+/* Windows thread related definitions */
 typedef HANDLE pthread_t;
 typedef HANDLE pthread_mutex_t;
 typedef HANDLE pthread_cond_t;
 #define pthread_mutex_init(m, a) (*(m) = CreateMutex(NULL, FALSE, NULL))
-#define pthread_mutex_destroy(m) CloseHandle(*(m))
-#define pthread_mutex_lock(m) WaitForSingleObject(*(m), INFINITE)
-#define pthread_mutex_unlock(m) ReleaseMutex(*(m))
+#define pthread_mutex_destroy(m) (CloseHandle(*(m)))
+#define pthread_mutex_lock(m) (WaitForSingleObject(*(m), INFINITE))
+#define pthread_mutex_unlock(m) (ReleaseMutex(*(m)))
 #define pthread_cond_init(c, a) (*(c) = CreateSemaphore(NULL, 0, LONG_MAX, NULL))
-#define pthread_cond_destroy(c) CloseHandle(*(c))
+#define pthread_cond_destroy(c) (CloseHandle(*(c)))
 #define pthread_cond_wait(c, m) \
-    do { \
-        pthread_mutex_unlock(m); \
-        WaitForSingleObject(*(c), INFINITE); \
-        pthread_mutex_lock(m); \
-    } while(0)
-#define pthread_cond_broadcast(c) ReleaseSemaphore(*(c), LONG_MAX, NULL)
+    (pthread_mutex_unlock(m), WaitForSingleObject(*(c), INFINITE), pthread_mutex_lock(m))
+#define pthread_cond_broadcast(c) (ReleaseSemaphore(*(c), LONG_MAX, NULL))
 #define pthread_create(t, a, f, arg) \
-    do { \
-        *(t) = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(f), (arg), 0, NULL); \
-    } while(0)
-#define pthread_join(t, r) WaitForSingleObject(t, INFINITE)
+    (*(t) = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(f), (arg), 0, NULL))
+#define pthread_join(t, r) (WaitForSingleObject(t, INFINITE))
 #else
 #include <unistd.h>
 #include <sys/wait.h>
@@ -83,7 +77,7 @@ static int g_tests_total = 0;
         } \
     } while(0)
 
-/* 线程参数结构体 */
+/* Thread parameter structure */
 typedef struct {
     spm_xp_memory_manager_t* manager;
     uint32_t block_id;
@@ -92,14 +86,14 @@ typedef struct {
     int result;
 } thread_param_t;
 
-/* 进程参数结构体 */
+/* Process parameter structure */
 typedef struct {
     char shm_name[256];
     size_t expand_size;
     int process_id;
 } process_param_t;
 
-/* 全局同步变量 */
+/* Global synchronization variables */
 static volatile int g_sync_flag = 0;
 #ifdef SPM_XP_WINDOWS
 static pthread_mutex_t g_sync_mutex;
@@ -110,28 +104,28 @@ static pthread_cond_t g_sync_cond = PTHREAD_COND_INITIALIZER;
 #endif
 
 /**
- * @brief 多线程同时扩容测试的线程函数
+ * @brief Thread function for multi-thread concurrent expansion test
  */
 static void* concurrent_expansion_thread_func(void* arg) {
     thread_param_t* param = (thread_param_t*)arg;
     spm_xp_error_t err;
     
-    /* 等待所有线程准备就绪 */
+    /* Wait for all threads to be ready */
     pthread_mutex_lock(&g_sync_mutex);
     g_sync_flag++;
     pthread_cond_wait(&g_sync_cond, &g_sync_mutex);
     pthread_mutex_unlock(&g_sync_mutex);
     
-    /* 执行扩容操作 */
+    /* Perform expansion operation */
     err = spm_xp_memory_expand(param->manager, param->block_id, param->expand_size);
     param->result = (err == SPM_XP_SUCCESS) ? 1 : 0;
     
-    /* 验证扩容结果 */
+    /* Verify expansion result */
     if (param->result == 1) {
         size_t size, used;
         uint32_t ref_count, flags;
         
-        err = spm_xp_memory_get_block_info(param->manager, param->block_id, 
+        err = spm_xp_memory_get_block_info(param->manager, param->block_id,
                                           &size, &used, &ref_count, &flags);
         if (err != SPM_XP_SUCCESS || size != param->expand_size) {
             param->result = 0;
@@ -142,10 +136,10 @@ static void* concurrent_expansion_thread_func(void* arg) {
 }
 
 /**
- * @brief 多线程同时扩容测试
+ * @brief Multi-thread concurrent expansion test
  */
 static void test_concurrent_expansion_threads(const char* shm_name) {
-    printf("\n=== 测试多线程同时扩容 ===\n");
+    printf("\n=== Testing Multi-thread Concurrent Expansion ===\n");
     
     spm_xp_memory_manager_t* manager = NULL;
     spm_xp_error_t err;
@@ -153,62 +147,62 @@ static void test_concurrent_expansion_threads(const char* shm_name) {
     thread_param_t thread_params[TEST_THREAD_COUNT];
     int success_count = 0;
     
-    /* 测试初始化：创建内存管理器 */
-    err = spm_xp_memory_manager_create(&manager, shm_name, 
+    /* Test initialization: Create memory manager */
+    err = spm_xp_memory_manager_create(&manager, shm_name,
                                       TEST_INITIAL_SIZE, TEST_MAX_SIZE, 0);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "创建内存管理器");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Create memory manager");
     
     if (!manager) {
-        printf("无法创建内存管理器，跳过测试\n");
+        printf("Cannot create memory manager, skipping test\n");
         return;
     }
     
-    /* 分配初始内存块 */
+    /* Allocate initial memory block */
     void* ptr = NULL;
     uint32_t block_id = 0;
     
     err = spm_xp_memory_allocate(manager, 1024, &ptr, &block_id);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "分配初始内存块");
-    TEST_ASSERT(ptr != NULL, "获取有效的内存块指针");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Allocate initial memory block");
+    TEST_ASSERT(ptr != NULL, "Get valid memory block pointer");
     
-    /* 在初始内存块中写入测试数据 */
+    /* Write test data in initial memory block */
     uint8_t* test_data = (uint8_t*)ptr;
     for (int i = 0; i < 256; i++) {
         test_data[i] = (uint8_t)i;
     }
     
-    /* 初始化线程参数 */
+    /* Initialize thread parameters */
     for (int i = 0; i < TEST_THREAD_COUNT; i++) {
         thread_params[i].manager = manager;
         thread_params[i].block_id = block_id;
-        thread_params[i].expand_size = TEST_EXPAND_SIZE + (i * 1024); /* 每个线程扩容大小略有不同 */
+        thread_params[i].expand_size = TEST_EXPAND_SIZE + (i * 1024); /* Each thread expands with slightly different size */
         thread_params[i].thread_id = i;
         thread_params[i].result = 0;
     }
     
-    /* 重置同步标志 */
+    /* Reset synchronization flag */
     g_sync_flag = 0;
     
-    /* 创建线程 */
+    /* Create threads */
     for (int i = 0; i < TEST_THREAD_COUNT; i++) {
-        if (pthread_create(&threads[i], NULL, concurrent_expansion_thread_func, 
+        if (pthread_create(&threads[i], NULL, concurrent_expansion_thread_func,
                           &thread_params[i]) != 0) {
-            printf("创建线程 %d 失败\n", i);
+            printf("Failed to create thread %d\n", i);
             continue;
         }
     }
     
-    /* 等待所有线程准备就绪 */
+    /* Wait for all threads to be ready */
     pthread_mutex_lock(&g_sync_mutex);
     while (g_sync_flag < TEST_THREAD_COUNT) {
         pthread_cond_wait(&g_sync_cond, &g_sync_mutex);
     }
     
-    /* 通知所有线程开始执行 */
+    /* Notify all threads to start execution */
     pthread_cond_broadcast(&g_sync_cond);
     pthread_mutex_unlock(&g_sync_mutex);
     
-    /* 等待所有线程完成 */
+    /* Wait for all threads to complete */
     for (int i = 0; i < TEST_THREAD_COUNT; i++) {
         pthread_join(threads[i], NULL);
         if (thread_params[i].result) {
@@ -216,24 +210,24 @@ static void test_concurrent_expansion_threads(const char* shm_name) {
         }
     }
     
-    /* 验证至少有一个线程成功扩容 */
-    TEST_ASSERT(success_count > 0, "至少有一个线程成功扩容");
+    /* Verify at least one thread successfully expanded */
+    TEST_ASSERT(success_count > 0, "At least one thread successfully expanded");
     
-    /* 验证最终内存块大小 */
+    /* Verify final memory block size */
     size_t size, used;
     uint32_t ref_count, flags;
     
-    err = spm_xp_memory_get_block_info(manager, block_id, &size, &used, 
+    err = spm_xp_memory_get_block_info(manager, block_id, &size, &used,
                                       &ref_count, &flags);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "获取内存块信息");
-    TEST_ASSERT(size >= TEST_EXPAND_SIZE, "验证内存块大小");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Get memory block information");
+    TEST_ASSERT(size >= TEST_EXPAND_SIZE, "Verify memory block size");
     
-    /* 验证数据完整性 */
+    /* Verify data integrity */
     void* check_ptr = NULL;
     size_t check_size = 0;
     
     err = spm_xp_memory_get_ptr(manager, block_id, &check_ptr, &check_size);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "获取内存块指针");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Get memory block pointer");
     
     uint8_t* check_data = (uint8_t*)check_ptr;
     int data_valid = 1;
@@ -243,30 +237,30 @@ static void test_concurrent_expansion_threads(const char* shm_name) {
             break;
         }
     }
-    TEST_ASSERT(data_valid, "验证数据完整性");
+    TEST_ASSERT(data_valid, "Verify data integrity");
     
-    /* 清理资源 */
+    /* Clean up resources */
     err = spm_xp_memory_free(manager, block_id);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "释放内存块");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Free memory block");
     
     spm_xp_memory_manager_destroy(manager);
-    TEST_ASSERT(1, "销毁内存管理器");
+    TEST_ASSERT(1, "Destroy memory manager");
 }
 
 /**
- * @brief 读写与扩容并发测试的线程函数 - 扩容操作
+ * @brief Thread function for read-write and expansion concurrent test - expansion operation
  */
 static void* read_write_expansion_thread_func(void* arg) {
     thread_param_t* param = (thread_param_t*)arg;
     spm_xp_error_t err;
     
-    /* 等待所有线程准备就绪 */
+    /* Wait for all threads to be ready */
     pthread_mutex_lock(&g_sync_mutex);
     g_sync_flag++;
     pthread_cond_wait(&g_sync_cond, &g_sync_mutex);
     pthread_mutex_unlock(&g_sync_mutex);
     
-    /* 执行扩容操作 */
+    /* Perform expansion operation */
     for (int i = 0; i < TEST_ITERATION_COUNT; i++) {
         size_t new_size = TEST_EXPAND_SIZE + (i * 1024);
         err = spm_xp_memory_expand(param->manager, param->block_id, new_size);
@@ -275,7 +269,7 @@ static void* read_write_expansion_thread_func(void* arg) {
             return NULL;
         }
         
-        /* 短暂休眠以模拟实际使用场景 */
+        /* Brief sleep to simulate actual usage scenario */
         spm_xp_sleep_ms(1);
     }
     
@@ -284,38 +278,38 @@ static void* read_write_expansion_thread_func(void* arg) {
 }
 
 /**
- * @brief 读写与扩容并发测试的线程函数 - 读写操作
+ * @brief Thread function for read-write and expansion concurrent test - read-write operation
  */
 static void* read_write_thread_func(void* arg) {
     thread_param_t* param = (thread_param_t*)arg;
     spm_xp_error_t err;
     
-    /* 等待所有线程准备就绪 */
+    /* Wait for all threads to be ready */
     pthread_mutex_lock(&g_sync_mutex);
     g_sync_flag++;
     pthread_cond_wait(&g_sync_cond, &g_sync_mutex);
     pthread_mutex_unlock(&g_sync_mutex);
     
-    /* 执行读写操作 */
+    /* Perform read-write operation */
     for (int i = 0; i < TEST_ITERATION_COUNT; i++) {
         void* ptr = NULL;
         size_t size = 0;
         
-        /* 获取内存块指针 */
+        /* Get memory block pointer */
         err = spm_xp_memory_get_ptr(param->manager, param->block_id, &ptr, &size);
         if (err != SPM_XP_SUCCESS || ptr == NULL) {
             param->result = 0;
             return NULL;
         }
         
-        /* 读取数据 */
+        /* Read data */
         uint8_t* data = (uint8_t*)ptr;
         uint8_t value = data[i % size];
         
-        /* 写入数据 */
+        /* Write data */
         data[(i + 256) % size] = (uint8_t)(value + 1);
         
-        /* 短暂休眠以模拟实际使用场景 */
+        /* Brief sleep to simulate actual usage scenario */
         spm_xp_sleep_ms(1);
     }
     
@@ -324,10 +318,10 @@ static void* read_write_thread_func(void* arg) {
 }
 
 /**
- * @brief 读写与扩容并发测试
+ * @brief Read-write and expansion concurrent test
  */
 static void test_read_write_concurrent_expansion(const char* shm_name) {
-    printf("\n=== 测试读写与扩容并发 ===\n");
+    printf("\n=== Testing Read-Write and Expansion Concurrent ===\n");
     
     spm_xp_memory_manager_t* manager = NULL;
     spm_xp_error_t err;
@@ -337,76 +331,76 @@ static void test_read_write_concurrent_expansion(const char* shm_name) {
     thread_param_t read_write_params[4];
     int success_count = 0;
     
-    /* 测试初始化：创建内存管理器 */
-    err = spm_xp_memory_manager_create(&manager, shm_name, 
+    /* Test initialization: Create memory manager */
+    err = spm_xp_memory_manager_create(&manager, shm_name,
                                       TEST_INITIAL_SIZE, TEST_MAX_SIZE, 0);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "创建内存管理器");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Create memory manager");
     
     if (!manager) {
-        printf("无法创建内存管理器，跳过测试\n");
+        printf("Cannot create memory manager, skipping test\n");
         return;
     }
     
-    /* 分配初始内存块 */
+    /* Allocate initial memory block */
     void* ptr = NULL;
     uint32_t block_id = 0;
     
     err = spm_xp_memory_allocate(manager, 4096, &ptr, &block_id);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "分配初始内存块");
-    TEST_ASSERT(ptr != NULL, "获取有效的内存块指针");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Allocate initial memory block");
+    TEST_ASSERT(ptr != NULL, "Get valid memory block pointer");
     
-    /* 在初始内存块中写入测试数据 */
+    /* Write test data in initial memory block */
     uint8_t* test_data = (uint8_t*)ptr;
     for (int i = 0; i < 4096; i++) {
         test_data[i] = (uint8_t)(i % 256);
     }
     
-    /* 初始化扩容线程参数 */
+    /* Initialize expansion thread parameters */
     expansion_param.manager = manager;
     expansion_param.block_id = block_id;
     expansion_param.expand_size = TEST_EXPAND_SIZE;
     expansion_param.thread_id = 0;
     expansion_param.result = 0;
     
-    /* 初始化读写线程参数 */
+    /* Initialize read-write thread parameters */
     for (int i = 0; i < 4; i++) {
         read_write_params[i].manager = manager;
         read_write_params[i].block_id = block_id;
-        read_write_params[i].expand_size = 0; /* 不使用 */
+        read_write_params[i].expand_size = 0; /* Not used */
         read_write_params[i].thread_id = i + 1;
         read_write_params[i].result = 0;
     }
     
-    /* 重置同步标志 */
+    /* Reset synchronization flag */
     g_sync_flag = 0;
     
-    /* 创建扩容线程 */
-    if (pthread_create(&expansion_thread, NULL, read_write_expansion_thread_func, 
+    /* Create expansion thread */
+    if (pthread_create(&expansion_thread, NULL, read_write_expansion_thread_func,
                       &expansion_param) != 0) {
-        printf("创建扩容线程失败\n");
+        printf("Failed to create expansion thread\n");
         goto cleanup;
     }
     
-    /* 创建读写线程 */
+    /* Create read-write threads */
     for (int i = 0; i < 4; i++) {
-        if (pthread_create(&read_write_threads[i], NULL, read_write_thread_func, 
+        if (pthread_create(&read_write_threads[i], NULL, read_write_thread_func,
                           &read_write_params[i]) != 0) {
-            printf("创建读写线程 %d 失败\n", i);
+            printf("Failed to create read-write thread %d\n", i);
             continue;
         }
     }
     
-    /* 等待所有线程准备就绪 */
+    /* Wait for all threads to be ready */
     pthread_mutex_lock(&g_sync_mutex);
-    while (g_sync_flag < 5) { /* 1个扩容线程 + 4个读写线程 */
+    while (g_sync_flag < 5) { /* 1 expansion thread + 4 read-write threads */
         pthread_cond_wait(&g_sync_cond, &g_sync_mutex);
     }
     
-    /* 通知所有线程开始执行 */
+    /* Notify all threads to start execution */
     pthread_cond_broadcast(&g_sync_cond);
     pthread_mutex_unlock(&g_sync_mutex);
     
-    /* 等待所有线程完成 */
+    /* Wait for all threads to complete */
     pthread_join(expansion_thread, NULL);
     if (expansion_param.result) {
         success_count++;
@@ -419,48 +413,48 @@ static void test_read_write_concurrent_expansion(const char* shm_name) {
         }
     }
     
-    /* 验证所有线程都成功执行 */
-    TEST_ASSERT_EQ(5, success_count, "所有线程都成功执行");
+    /* Verify all threads executed successfully */
+    TEST_ASSERT_EQ(5, success_count, "All threads executed successfully");
     
-    /* 验证最终内存块大小 */
+    /* Verify final memory block size */
     size_t size, used;
     uint32_t ref_count, flags;
     
-    err = spm_xp_memory_get_block_info(manager, block_id, &size, &used, 
+    err = spm_xp_memory_get_block_info(manager, block_id, &size, &used,
                                       &ref_count, &flags);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "获取内存块信息");
-    TEST_ASSERT(size >= TEST_INITIAL_SIZE, "验证内存块大小");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Get memory block information");
+    TEST_ASSERT(size >= TEST_INITIAL_SIZE, "Verify memory block size");
     
-    /* 验证数据完整性 */
+    /* Verify data integrity */
     void* check_ptr = NULL;
     size_t check_size = 0;
     
     err = spm_xp_memory_get_ptr(manager, block_id, &check_ptr, &check_size);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "获取内存块指针");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Get memory block pointer");
     
     uint8_t* check_data = (uint8_t*)check_ptr;
     int data_corrupted = 0;
     for (int i = 0; i < 4096; i++) {
-        /* 检查数据是否在合理范围内 */
+        /* Check if data is within reasonable range */
         if (check_data[i] > (uint8_t)((i % 256) + 5)) {
             data_corrupted = 1;
             break;
         }
     }
-    TEST_ASSERT(!data_corrupted, "验证数据完整性");
+    TEST_ASSERT(!data_corrupted, "Verify data integrity");
     
 cleanup:
-    /* 清理资源 */
+    /* Clean up resources */
     err = spm_xp_memory_free(manager, block_id);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "释放内存块");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Free memory block");
     
     spm_xp_memory_manager_destroy(manager);
-    TEST_ASSERT(1, "销毁内存管理器");
+    TEST_ASSERT(1, "Destroy memory manager");
 }
 
 #ifdef SPM_XP_WINDOWS
 /**
- * @brief 多进程扩容测试的进程函数
+ * @brief Process function for multi-process expansion test
  */
 static DWORD WINAPI concurrent_expansion_process_func(LPVOID arg) {
     process_param_t* param = (process_param_t*)arg;
@@ -468,23 +462,23 @@ static DWORD WINAPI concurrent_expansion_process_func(LPVOID arg) {
     spm_xp_error_t err;
     DWORD result = 0;
     
-    /* 打开现有的内存管理器 */
-    err = spm_xp_memory_manager_create(&manager, param->shm_name, 
-                                      TEST_INITIAL_SIZE, TEST_MAX_SIZE, 
+    /* Open existing memory manager */
+    err = spm_xp_memory_manager_create(&manager, param->shm_name,
+                                      TEST_INITIAL_SIZE, TEST_MAX_SIZE,
                                       SPM_XP_FLAG_NONE);
     if (err != SPM_XP_SUCCESS || !manager) {
-        printf("进程 %d 无法打开内存管理器\n", param->process_id);
+        printf("Process %d cannot open memory manager\n", param->process_id);
         return 0;
     }
     
-    /* 等待所有进程准备就绪 */
+    /* Wait for all processes to be ready */
     pthread_mutex_lock(&g_sync_mutex);
     g_sync_flag++;
     pthread_cond_wait(&g_sync_cond, &g_sync_mutex);
     pthread_mutex_unlock(&g_sync_mutex);
     
-    /* 执行扩容操作 */
-    uint32_t block_id = 1; /* 假设第一个内存块的ID为1 */
+    /* Perform expansion operation */
+    uint32_t block_id = 1; /* Assume the first memory block ID is 1 */
     for (int i = 0; i < 10; i++) {
         size_t new_size = TEST_EXPAND_SIZE + (param->process_id * 1024) + (i * 512);
         err = spm_xp_memory_expand(manager, block_id, new_size);
@@ -492,18 +486,18 @@ static DWORD WINAPI concurrent_expansion_process_func(LPVOID arg) {
             result = 1;
         }
         
-        /* 短暂休眠以模拟实际使用场景 */
+        /* Brief sleep to simulate actual usage scenario */
         Sleep(1);
     }
     
-    /* 清理资源 */
+    /* Clean up resources */
     spm_xp_memory_manager_destroy(manager);
     
     return result;
 }
 #else
 /**
- * @brief 多进程扩容测试的进程函数
+ * @brief Process function for multi-process expansion test
  */
 static int concurrent_expansion_process_func(void* arg) {
     process_param_t* param = (process_param_t*)arg;
@@ -511,23 +505,23 @@ static int concurrent_expansion_process_func(void* arg) {
     spm_xp_error_t err;
     int result = 0;
     
-    /* 打开现有的内存管理器 */
-    err = spm_xp_memory_manager_create(&manager, param->shm_name, 
-                                      TEST_INITIAL_SIZE, TEST_MAX_SIZE, 
+    /* Open existing memory manager */
+    err = spm_xp_memory_manager_create(&manager, param->shm_name,
+                                      TEST_INITIAL_SIZE, TEST_MAX_SIZE,
                                       SPM_XP_FLAG_NONE);
     if (err != SPM_XP_SUCCESS || !manager) {
-        printf("进程 %d 无法打开内存管理器\n", param->process_id);
+        printf("Process %d cannot open memory manager\n", param->process_id);
         exit(0);
     }
     
-    /* 等待所有进程准备就绪 */
+    /* Wait for all processes to be ready */
     pthread_mutex_lock(&g_sync_mutex);
     g_sync_flag++;
     pthread_cond_wait(&g_sync_cond, &g_sync_mutex);
     pthread_mutex_unlock(&g_sync_mutex);
     
-    /* 执行扩容操作 */
-    uint32_t block_id = 1; /* 假设第一个内存块的ID为1 */
+    /* Perform expansion operation */
+    uint32_t block_id = 1; /* Assume the first memory block ID is 1 */
     for (int i = 0; i < 10; i++) {
         size_t new_size = TEST_EXPAND_SIZE + (param->process_id * 1024) + (i * 512);
         err = spm_xp_memory_expand(manager, block_id, new_size);
@@ -535,11 +529,11 @@ static int concurrent_expansion_process_func(void* arg) {
             result = 1;
         }
         
-        /* 短暂休眠以模拟实际使用场景 */
+        /* Brief sleep to simulate actual usage scenario */
         usleep(1000);
     }
     
-    /* 清理资源 */
+    /* Clean up resources */
     spm_xp_memory_manager_destroy(manager);
     
     exit(result);
@@ -547,47 +541,47 @@ static int concurrent_expansion_process_func(void* arg) {
 #endif
 
 /**
- * @brief 多进程扩容测试
+ * @brief Multi-process expansion test
  */
 static void test_concurrent_expansion_processes(const char* shm_name) {
-    printf("\n=== 测试多进程扩容 ===\n");
+    printf("\n=== Testing Multi-process Expansion ===\n");
     
     spm_xp_memory_manager_t* manager = NULL;
     spm_xp_error_t err;
     int success_count = 0;
     
-    /* 测试初始化：创建内存管理器 */
-    err = spm_xp_memory_manager_create(&manager, shm_name, 
-                                      TEST_INITIAL_SIZE, TEST_MAX_SIZE, 
+    /* Test initialization: Create memory manager */
+    err = spm_xp_memory_manager_create(&manager, shm_name,
+                                      TEST_INITIAL_SIZE, TEST_MAX_SIZE,
                                       SPM_XP_FLAG_CREATE_NEW);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "创建内存管理器");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Create memory manager");
     
     if (!manager) {
-        printf("无法创建内存管理器，跳过测试\n");
+        printf("Cannot create memory manager, skipping test\n");
         return;
     }
     
-    /* 分配初始内存块 */
+    /* Allocate initial memory block */
     void* ptr = NULL;
     uint32_t block_id = 0;
     
     err = spm_xp_memory_allocate(manager, 1024, &ptr, &block_id);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "分配初始内存块");
-    TEST_ASSERT(ptr != NULL, "获取有效的内存块指针");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Allocate initial memory block");
+    TEST_ASSERT(ptr != NULL, "Get valid memory block pointer");
     
-    /* 在初始内存块中写入测试数据 */
+    /* Write test data in initial memory block */
     uint8_t* test_data = (uint8_t*)ptr;
     for (int i = 0; i < 256; i++) {
         test_data[i] = (uint8_t)i;
     }
     
 #ifdef SPM_XP_WINDOWS
-    /* Windows进程创建 */
+    /* Windows process creation */
     HANDLE processes[TEST_PROCESS_COUNT];
     process_param_t process_params[TEST_PROCESS_COUNT];
     DWORD exit_codes[TEST_PROCESS_COUNT];
     
-    /* 初始化进程参数 */
+    /* Initialize process parameters */
     for (int i = 0; i < TEST_PROCESS_COUNT; i++) {
         strncpy(process_params[i].shm_name, shm_name, sizeof(process_params[i].shm_name) - 1);
         process_params[i].shm_name[sizeof(process_params[i].shm_name) - 1] = '\0';
@@ -595,33 +589,33 @@ static void test_concurrent_expansion_processes(const char* shm_name) {
         process_params[i].process_id = i;
     }
     
-    /* 重置同步标志 */
+    /* Reset synchronization flag */
     g_sync_flag = 0;
     
-    /* 创建进程 */
+    /* Create processes */
     for (int i = 0; i < TEST_PROCESS_COUNT; i++) {
-        processes[i] = CreateThread(NULL, 0, concurrent_expansion_process_func, 
+        processes[i] = CreateThread(NULL, 0, concurrent_expansion_process_func,
                                    &process_params[i], 0, NULL);
         if (processes[i] == NULL) {
-            printf("创建进程 %d 失败\n", i);
+            printf("Failed to create process %d\n", i);
             continue;
         }
     }
     
-    /* 等待所有进程准备就绪 */
+    /* Wait for all processes to be ready */
     pthread_mutex_lock(&g_sync_mutex);
     while (g_sync_flag < TEST_PROCESS_COUNT) {
         pthread_cond_wait(&g_sync_cond, &g_sync_mutex);
     }
     
-    /* 通知所有进程开始执行 */
+    /* Notify all processes to start execution */
     pthread_cond_broadcast(&g_sync_cond);
     pthread_mutex_unlock(&g_sync_mutex);
     
-    /* 等待所有进程完成 */
+    /* Wait for all processes to complete */
     WaitForMultipleObjects(TEST_PROCESS_COUNT, processes, TRUE, INFINITE);
     
-    /* 获取进程退出代码 */
+    /* Get process exit codes */
     for (int i = 0; i < TEST_PROCESS_COUNT; i++) {
         GetExitCodeThread(processes[i], &exit_codes[i]);
         if (exit_codes[i] == 1) {
@@ -630,12 +624,12 @@ static void test_concurrent_expansion_processes(const char* shm_name) {
         CloseHandle(processes[i]);
     }
 #else
-    /* Linux/Unix进程创建 */
+    /* Linux/Unix process creation */
     pid_t pids[TEST_PROCESS_COUNT];
     process_param_t process_params[TEST_PROCESS_COUNT];
     int status;
     
-    /* 初始化进程参数 */
+    /* Initialize process parameters */
     for (int i = 0; i < TEST_PROCESS_COUNT; i++) {
         strncpy(process_params[i].shm_name, shm_name, sizeof(process_params[i].shm_name) - 1);
         process_params[i].shm_name[sizeof(process_params[i].shm_name) - 1] = '\0';
@@ -643,33 +637,33 @@ static void test_concurrent_expansion_processes(const char* shm_name) {
         process_params[i].process_id = i;
     }
     
-    /* 重置同步标志 */
+    /* Reset synchronization flag */
     g_sync_flag = 0;
     
-    /* 创建进程 */
+    /* Create processes */
     for (int i = 0; i < TEST_PROCESS_COUNT; i++) {
         pids[i] = fork();
         if (pids[i] < 0) {
-            printf("创建进程 %d 失败\n", i);
+            printf("Failed to create process %d\n", i);
             continue;
         } else if (pids[i] == 0) {
-            /* 子进程 */
+            /* Child process */
             concurrent_expansion_process_func(&process_params[i]);
             exit(0);
         }
     }
     
-    /* 等待所有进程准备就绪 */
+    /* Wait for all processes to be ready */
     pthread_mutex_lock(&g_sync_mutex);
     while (g_sync_flag < TEST_PROCESS_COUNT) {
         pthread_cond_wait(&g_sync_cond, &g_sync_mutex);
     }
     
-    /* 通知所有进程开始执行 */
+    /* Notify all processes to start execution */
     pthread_cond_broadcast(&g_sync_cond);
     pthread_mutex_unlock(&g_sync_mutex);
     
-    /* 等待所有进程完成 */
+    /* Wait for all processes to complete */
     for (int i = 0; i < TEST_PROCESS_COUNT; i++) {
         waitpid(pids[i], &status, 0);
         if (WIFEXITED(status) && WEXITSTATUS(status) == 1) {
@@ -678,24 +672,24 @@ static void test_concurrent_expansion_processes(const char* shm_name) {
     }
 #endif
     
-    /* 验证至少有一个进程成功扩容 */
-    TEST_ASSERT(success_count > 0, "至少有一个进程成功扩容");
+    /* Verify at least one process successfully expanded */
+    TEST_ASSERT(success_count > 0, "At least one process successfully expanded");
     
-    /* 验证最终内存块大小 */
+    /* Verify final memory block size */
     size_t size, used;
     uint32_t ref_count, flags;
     
-    err = spm_xp_memory_get_block_info(manager, block_id, &size, &used, 
+    err = spm_xp_memory_get_block_info(manager, block_id, &size, &used,
                                       &ref_count, &flags);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "获取内存块信息");
-    TEST_ASSERT(size >= TEST_INITIAL_SIZE, "验证内存块大小");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Get memory block information");
+    TEST_ASSERT(size >= TEST_INITIAL_SIZE, "Verify memory block size");
     
-    /* 验证数据完整性 */
+    /* Verify data integrity */
     void* check_ptr = NULL;
     size_t check_size = 0;
     
     err = spm_xp_memory_get_ptr(manager, block_id, &check_ptr, &check_size);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "获取内存块指针");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Get memory block pointer");
     
     uint8_t* check_data = (uint8_t*)check_ptr;
     int data_valid = 1;
@@ -705,24 +699,24 @@ static void test_concurrent_expansion_processes(const char* shm_name) {
             break;
         }
     }
-    TEST_ASSERT(data_valid, "验证数据完整性");
+    TEST_ASSERT(data_valid, "Verify data integrity");
     
-    /* 清理资源 */
+    /* Clean up resources */
     err = spm_xp_memory_free(manager, block_id);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "释放内存块");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Free memory block");
     
     spm_xp_memory_manager_destroy(manager);
-    TEST_ASSERT(1, "销毁内存管理器");
+    TEST_ASSERT(1, "Destroy memory manager");
 }
 
 /**
- * @brief 高频扩容测试的线程函数
+ * @brief Thread function for high-frequency expansion test
  */
 static void* high_frequency_expansion_thread_func(void* arg) {
     thread_param_t* param = (thread_param_t*)arg;
     spm_xp_error_t err;
     
-    /* 执行高频扩容操作 */
+    /* Perform high-frequency expansion operation */
     for (int i = 0; i < TEST_HIGH_FREQUENCY_ITERATIONS; i++) {
         size_t new_size = TEST_INITIAL_SIZE + (i % 10) * 1024;
         err = spm_xp_memory_expand(param->manager, param->block_id, new_size);
@@ -737,10 +731,10 @@ static void* high_frequency_expansion_thread_func(void* arg) {
 }
 
 /**
- * @brief 高频扩容测试
+ * @brief High-frequency expansion test
  */
 static void test_high_frequency_expansion(const char* shm_name) {
-    printf("\n=== 测试高频扩容 ===\n");
+    printf("\n=== Testing High-frequency Expansion ===\n");
     
     spm_xp_memory_manager_t* manager = NULL;
     spm_xp_error_t err;
@@ -748,49 +742,49 @@ static void test_high_frequency_expansion(const char* shm_name) {
     thread_param_t thread_params[4];
     int success_count = 0;
     
-    /* 测试初始化：创建内存管理器 */
-    err = spm_xp_memory_manager_create(&manager, shm_name, 
+    /* Test initialization: Create memory manager */
+    err = spm_xp_memory_manager_create(&manager, shm_name,
                                       TEST_INITIAL_SIZE, TEST_MAX_SIZE, 0);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "创建内存管理器");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Create memory manager");
     
     if (!manager) {
-        printf("无法创建内存管理器，跳过测试\n");
+        printf("Cannot create memory manager, skipping test\n");
         return;
     }
     
-    /* 分配初始内存块 */
+    /* Allocate initial memory block */
     void* ptr = NULL;
     uint32_t block_id = 0;
     
     err = spm_xp_memory_allocate(manager, 1024, &ptr, &block_id);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "分配初始内存块");
-    TEST_ASSERT(ptr != NULL, "获取有效的内存块指针");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Allocate initial memory block");
+    TEST_ASSERT(ptr != NULL, "Get valid memory block pointer");
     
-    /* 在初始内存块中写入测试数据 */
+    /* Write test data in initial memory block */
     uint8_t* test_data = (uint8_t*)ptr;
     for (int i = 0; i < 256; i++) {
         test_data[i] = (uint8_t)i;
     }
     
-    /* 初始化线程参数 */
+    /* Initialize thread parameters */
     for (int i = 0; i < 4; i++) {
         thread_params[i].manager = manager;
         thread_params[i].block_id = block_id;
-        thread_params[i].expand_size = 0; /* 不使用 */
+        thread_params[i].expand_size = 0; /* Not used */
         thread_params[i].thread_id = i;
         thread_params[i].result = 0;
     }
     
-    /* 创建线程 */
+    /* Create threads */
     for (int i = 0; i < 4; i++) {
-        if (pthread_create(&threads[i], NULL, high_frequency_expansion_thread_func, 
+        if (pthread_create(&threads[i], NULL, high_frequency_expansion_thread_func,
                           &thread_params[i]) != 0) {
-            printf("创建线程 %d 失败\n", i);
+            printf("Failed to create thread %d\n", i);
             continue;
         }
     }
     
-    /* 等待所有线程完成 */
+    /* Wait for all threads to complete */
     for (int i = 0; i < 4; i++) {
         pthread_join(threads[i], NULL);
         if (thread_params[i].result) {
@@ -798,24 +792,24 @@ static void test_high_frequency_expansion(const char* shm_name) {
         }
     }
     
-    /* 验证所有线程都成功执行 */
-    TEST_ASSERT_EQ(4, success_count, "所有线程都成功执行");
+    /* Verify all threads executed successfully */
+    TEST_ASSERT_EQ(4, success_count, "All threads executed successfully");
     
-    /* 验证最终内存块大小 */
+    /* Verify final memory block size */
     size_t size, used;
     uint32_t ref_count, flags;
     
-    err = spm_xp_memory_get_block_info(manager, block_id, &size, &used, 
+    err = spm_xp_memory_get_block_info(manager, block_id, &size, &used,
                                       &ref_count, &flags);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "获取内存块信息");
-    TEST_ASSERT(size >= TEST_INITIAL_SIZE, "验证内存块大小");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Get memory block information");
+    TEST_ASSERT(size >= TEST_INITIAL_SIZE, "Verify memory block size");
     
-    /* 验证数据完整性 */
+    /* Verify data integrity */
     void* check_ptr = NULL;
     size_t check_size = 0;
     
     err = spm_xp_memory_get_ptr(manager, block_id, &check_ptr, &check_size);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "获取内存块指针");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Get memory block pointer");
     
     uint8_t* check_data = (uint8_t*)check_ptr;
     int data_valid = 1;
@@ -825,24 +819,24 @@ static void test_high_frequency_expansion(const char* shm_name) {
             break;
         }
     }
-    TEST_ASSERT(data_valid, "验证数据完整性");
+    TEST_ASSERT(data_valid, "Verify data integrity");
     
-    /* 清理资源 */
+    /* Clean up resources */
     err = spm_xp_memory_free(manager, block_id);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "释放内存块");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Free memory block");
     
     spm_xp_memory_manager_destroy(manager);
-    TEST_ASSERT(1, "销毁内存管理器");
+    TEST_ASSERT(1, "Destroy memory manager");
 }
 
 /**
- * @brief 混合操作并发测试的线程函数 - 扩容操作
+ * @brief Thread function for mixed operations concurrent test - expansion operation
  */
 static void* mixed_expansion_thread_func(void* arg) {
     thread_param_t* param = (thread_param_t*)arg;
     spm_xp_error_t err;
     
-    /* 执行扩容操作 */
+    /* Perform expansion operation */
     for (int i = 0; i < TEST_ITERATION_COUNT; i++) {
         size_t new_size = TEST_EXPAND_SIZE + (i * 512);
         err = spm_xp_memory_expand(param->manager, param->block_id, new_size);
@@ -851,7 +845,7 @@ static void* mixed_expansion_thread_func(void* arg) {
             return NULL;
         }
         
-        /* 短暂休眠 */
+        /* Brief sleep */
         spm_xp_sleep_ms(1);
     }
     
@@ -860,14 +854,14 @@ static void* mixed_expansion_thread_func(void* arg) {
 }
 
 /**
- * @brief 混合操作并发测试的线程函数 - 分配操作
+ * @brief Thread function for mixed operations concurrent test - allocation operation
  */
 static void* mixed_allocation_thread_func(void* arg) {
     thread_param_t* param = (thread_param_t*)arg;
     spm_xp_error_t err;
     uint32_t block_ids[10];
     
-    /* 执行分配操作 */
+    /* Perform allocation operation */
     for (int i = 0; i < 10; i++) {
         void* ptr = NULL;
         uint32_t block_id = 0;
@@ -880,17 +874,17 @@ static void* mixed_allocation_thread_func(void* arg) {
         
         block_ids[i] = block_id;
         
-        /* 在内存块中写入测试数据 */
+        /* Write test data in memory block */
         uint8_t* data = (uint8_t*)ptr;
         for (int j = 0; j < 256; j++) {
             data[j] = (uint8_t)((i + j) % 256);
         }
         
-        /* 短暂休眠 */
+        /* Brief sleep */
         spm_xp_sleep_ms(1);
     }
     
-    /* 释放分配的内存块 */
+    /* Free allocated memory blocks */
     for (int i = 0; i < 10; i++) {
         err = spm_xp_memory_free(param->manager, block_ids[i]);
         if (err != SPM_XP_SUCCESS) {
@@ -904,32 +898,32 @@ static void* mixed_allocation_thread_func(void* arg) {
 }
 
 /**
- * @brief 混合操作并发测试的线程函数 - 读写操作
+ * @brief Thread function for mixed operations concurrent test - read-write operation
  */
 static void* mixed_read_write_thread_func(void* arg) {
     thread_param_t* param = (thread_param_t*)arg;
     spm_xp_error_t err;
     
-    /* 执行读写操作 */
+    /* Perform read-write operation */
     for (int i = 0; i < TEST_ITERATION_COUNT; i++) {
         void* ptr = NULL;
         size_t size = 0;
         
-        /* 获取内存块指针 */
+        /* Get memory block pointer */
         err = spm_xp_memory_get_ptr(param->manager, param->block_id, &ptr, &size);
         if (err != SPM_XP_SUCCESS || ptr == NULL) {
             param->result = 0;
             return NULL;
         }
         
-        /* 读取数据 */
+        /* Read data */
         uint8_t* data = (uint8_t*)ptr;
         uint8_t value = data[i % size];
         
-        /* 写入数据 */
+        /* Write data */
         data[(i + 256) % size] = (uint8_t)(value + 1);
         
-        /* 短暂休眠 */
+        /* Brief sleep */
         spm_xp_sleep_ms(1);
     }
     
@@ -938,10 +932,10 @@ static void* mixed_read_write_thread_func(void* arg) {
 }
 
 /**
- * @brief 混合操作并发测试
+ * @brief Mixed operations concurrent test
  */
 static void test_mixed_operations_concurrent(const char* shm_name) {
-    printf("\n=== 测试混合操作并发 ===\n");
+    printf("\n=== Testing Mixed Operations Concurrent ===\n");
     
     spm_xp_memory_manager_t* manager = NULL;
     spm_xp_error_t err;
@@ -953,73 +947,73 @@ static void test_mixed_operations_concurrent(const char* shm_name) {
     thread_param_t read_write_param;
     int success_count = 0;
     
-    /* 测试初始化：创建内存管理器 */
-    err = spm_xp_memory_manager_create(&manager, shm_name, 
+    /* Test initialization: Create memory manager */
+    err = spm_xp_memory_manager_create(&manager, shm_name,
                                       TEST_INITIAL_SIZE, TEST_MAX_SIZE, 0);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "创建内存管理器");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Create memory manager");
     
     if (!manager) {
-        printf("无法创建内存管理器，跳过测试\n");
+        printf("Cannot create memory manager, skipping test\n");
         return;
     }
     
-    /* 分配初始内存块 */
+    /* Allocate initial memory block */
     void* ptr = NULL;
     uint32_t block_id = 0;
     
     err = spm_xp_memory_allocate(manager, 4096, &ptr, &block_id);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "分配初始内存块");
-    TEST_ASSERT(ptr != NULL, "获取有效的内存块指针");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Allocate initial memory block");
+    TEST_ASSERT(ptr != NULL, "Get valid memory block pointer");
     
-    /* 在初始内存块中写入测试数据 */
+    /* Write test data in initial memory block */
     uint8_t* test_data = (uint8_t*)ptr;
     for (int i = 0; i < 4096; i++) {
         test_data[i] = (uint8_t)(i % 256);
     }
     
-    /* 初始化扩容线程参数 */
+    /* Initialize expansion thread parameters */
     expansion_param.manager = manager;
     expansion_param.block_id = block_id;
-    expansion_param.expand_size = 0; /* 不使用 */
+    expansion_param.expand_size = 0; /* Not used */
     expansion_param.thread_id = 0;
     expansion_param.result = 0;
     
-    /* 初始化分配线程参数 */
+    /* Initialize allocation thread parameters */
     allocation_param.manager = manager;
-    allocation_param.block_id = 0; /* 不使用 */
-    allocation_param.expand_size = 0; /* 不使用 */
+    allocation_param.block_id = 0; /* Not used */
+    allocation_param.expand_size = 0; /* Not used */
     allocation_param.thread_id = 1;
     allocation_param.result = 0;
     
-    /* 初始化读写线程参数 */
+    /* Initialize read-write thread parameters */
     read_write_param.manager = manager;
     read_write_param.block_id = block_id;
-    read_write_param.expand_size = 0; /* 不使用 */
+    read_write_param.expand_size = 0; /* Not used */
     read_write_param.thread_id = 2;
     read_write_param.result = 0;
     
-    /* 创建扩容线程 */
-    if (pthread_create(&expansion_thread, NULL, mixed_expansion_thread_func, 
+    /* Create expansion thread */
+    if (pthread_create(&expansion_thread, NULL, mixed_expansion_thread_func,
                       &expansion_param) != 0) {
-        printf("创建扩容线程失败\n");
+        printf("Failed to create expansion thread\n");
         goto cleanup;
     }
     
-    /* 创建分配线程 */
-    if (pthread_create(&allocation_thread, NULL, mixed_allocation_thread_func, 
+    /* Create allocation thread */
+    if (pthread_create(&allocation_thread, NULL, mixed_allocation_thread_func,
                       &allocation_param) != 0) {
-        printf("创建分配线程失败\n");
+        printf("Failed to create allocation thread\n");
         goto cleanup;
     }
     
-    /* 创建读写线程 */
-    if (pthread_create(&read_write_thread, NULL, mixed_read_write_thread_func, 
+    /* Create read-write thread */
+    if (pthread_create(&read_write_thread, NULL, mixed_read_write_thread_func,
                       &read_write_param) != 0) {
-        printf("创建读写线程失败\n");
+        printf("Failed to create read-write thread\n");
         goto cleanup;
     }
     
-    /* 等待所有线程完成 */
+    /* Wait for all threads to complete */
     pthread_join(expansion_thread, NULL);
     if (expansion_param.result) {
         success_count++;
@@ -1035,92 +1029,92 @@ static void test_mixed_operations_concurrent(const char* shm_name) {
         success_count++;
     }
     
-    /* 验证所有线程都成功执行 */
-    TEST_ASSERT_EQ(3, success_count, "所有线程都成功执行");
+    /* Verify all threads executed successfully */
+    TEST_ASSERT_EQ(3, success_count, "All threads executed successfully");
     
-    /* 验证最终内存块大小 */
+    /* Verify final memory block size */
     size_t size, used;
     uint32_t ref_count, flags;
     
-    err = spm_xp_memory_get_block_info(manager, block_id, &size, &used, 
+    err = spm_xp_memory_get_block_info(manager, block_id, &size, &used,
                                       &ref_count, &flags);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "获取内存块信息");
-    TEST_ASSERT(size >= TEST_INITIAL_SIZE, "验证内存块大小");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Get memory block information");
+    TEST_ASSERT(size >= TEST_INITIAL_SIZE, "Verify memory block size");
     
-    /* 验证数据完整性 */
+    /* Verify data integrity */
     void* check_ptr = NULL;
     size_t check_size = 0;
     
     err = spm_xp_memory_get_ptr(manager, block_id, &check_ptr, &check_size);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "获取内存块指针");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Get memory block pointer");
     
     uint8_t* check_data = (uint8_t*)check_ptr;
     int data_corrupted = 0;
     for (int i = 0; i < 4096; i++) {
-        /* 检查数据是否在合理范围内 */
+        /* Check if data is within reasonable range */
         if (check_data[i] > (uint8_t)((i % 256) + 10)) {
             data_corrupted = 1;
             break;
         }
     }
-    TEST_ASSERT(!data_corrupted, "验证数据完整性");
+    TEST_ASSERT(!data_corrupted, "Verify data integrity");
     
-    /* 验证内存管理器统计信息 */
+    /* Verify memory manager statistics */
     size_t total_size, used_size;
     uint32_t block_count, free_count;
     
-    err = spm_xp_memory_get_stats(manager, &total_size, &used_size, 
+    err = spm_xp_memory_get_stats(manager, &total_size, &used_size,
                                   &block_count, &free_count);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "获取内存管理器统计信息");
-    TEST_ASSERT(block_count >= 1, "验证内存块数量");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Get memory manager statistics");
+    TEST_ASSERT(block_count >= 1, "Verify memory block count");
     
 cleanup:
-    /* 清理资源 */
+    /* Clean up resources */
     err = spm_xp_memory_free(manager, block_id);
-    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "释放内存块");
+    TEST_ASSERT_EQ(SPM_XP_SUCCESS, err, "Free memory block");
     
     spm_xp_memory_manager_destroy(manager);
-    TEST_ASSERT(1, "销毁内存管理器");
+    TEST_ASSERT(1, "Destroy memory manager");
 }
 
 int main() {
-    printf("并发扩容测试算例\n");
-    printf("==============\n");
+    printf("Concurrent Expansion Test Cases\n");
+    printf("=============================\n");
     
 #ifdef SPM_XP_WINDOWS
-    // 初始化Windows平台下的同步变量
+    // Initialize synchronization variables for Windows platform
     pthread_mutex_init(&g_sync_mutex, NULL);
     pthread_cond_init(&g_sync_cond, NULL);
 #endif
     
-    // 生成唯一的名称以避免冲突
+    // Generate unique name to avoid conflicts
     char unique_name[256];
     snprintf(unique_name, sizeof(unique_name), "test_expansion_concurrent_%d_%ld_%d",
              (int)getpid(), (long)time(NULL), rand());
     
-    // 清理之前可能存在的共享内存
+    // Clean up any existing shared memory from previous runs
     spm_xp_shm_unlink(unique_name);
     
-    // 执行并发扩容测试
+    // Execute concurrent expansion tests
     test_concurrent_expansion_threads(unique_name);
     test_read_write_concurrent_expansion(unique_name);
     test_concurrent_expansion_processes(unique_name);
     test_high_frequency_expansion(unique_name);
     test_mixed_operations_concurrent(unique_name);
     
-    // 清理共享内存
+    // Clean up shared memory
     spm_xp_shm_unlink(unique_name);
     
 #ifdef SPM_XP_WINDOWS
-    // 销毁Windows平台下的同步变量
+    // Destroy synchronization variables for Windows platform
     pthread_mutex_destroy(&g_sync_mutex);
     pthread_cond_destroy(&g_sync_cond);
 #endif
     
     printf("\n");
-    printf("==============\n");
-    printf("测试结果: %d/%d 通过\n", g_tests_passed, g_tests_total);
-    printf("==============\n");
+    printf("=============================\n");
+    printf("Test Results: %d/%d passed\n", g_tests_passed, g_tests_total);
+    printf("=============================\n");
     
     return (g_tests_passed == g_tests_total) ? 0 : 1;
 }
