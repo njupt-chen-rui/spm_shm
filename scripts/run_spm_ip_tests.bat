@@ -10,6 +10,13 @@ echo.
 rem Ensure build output dir exists (use 'build' for consistency)
 if not exist build mkdir build
 
+rem Configure CMake build directory (create cache)
+cmake -S . -B build
+if errorlevel 1 (
+  echo CMake configure failed
+  exit /b 1
+)
+
 rem Build project (Debug)
 cmake --build build --config Debug --parallel 4
 if errorlevel 1 (

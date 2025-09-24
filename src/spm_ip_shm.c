@@ -358,61 +358,47 @@ SPM_IP_API spm_ip_error_t spm_ip_shm_named_allocate(spm_ip_shm_mgr_t* shm_mgr, c
         return SPM_IP_FAILED;
     }
 
-    /* Shared metadata in shared memory (resides at start of data area) */
-    size_t data_area_size = 0;
-    uint8_t* data_area = (uint8_t*)spm_xp_shm_get_ptr(shm_mgr->shm_handle, &data_area_size);
-    if (!data_area) {
-        spm_xp_mutex_unlock(shm_mgr->mutex);
-        return SPM_IP_FAILED;
-    }
-    spm_ip_shared_metadata_t* meta = (spm_ip_shared_metadata_t*)data_area;
-
-    /* Check if name already exists in shared metadata */
+    /* First, check manager-local named allocations to ensure name doesn't already exist */
     for (int i = 0; i < SPM_IP_MAX_NAMED_ALLOCATIONS; i++) {
-        if (meta->named[i].in_use && strcmp(meta->named[i].name, name) == 0) {
+        if (shm_mgr->named_allocations[i].in_use && strcmp(shm_mgr->named_allocations[i].name, name) == 0) {
             spm_xp_mutex_unlock(shm_mgr->mutex);
-            return SPM_IP_FAILED; /* Name already exists */
+            return SPM_IP_FAILED; /* Name already exists in manager */
         }
     }
 
-    /* Compute available space (data area minus metadata header) */
-    size_t meta_size = sizeof(spm_ip_shared_metadata_t);
-    if (meta_size + meta->used_size + size > data_area_size) {
-        spm_xp_mutex_unlock(shm_mgr->mutex);
-        return SPM_IP_FAILED;
-    }
-
-    /* Allocate inside data area: offset = meta_size + used_size (relative to data area base) */
-    spm_ip_shm_offset_t alloc_offset = (spm_ip_shm_offset_t)(meta_size + meta->used_size);
-    void* ptr = (void*)(data_area + alloc_offset);
-
-    /* zero the allocated region */
-    memset(ptr, 0, size);
-
-    /* Add named entry into shared metadata */
-    bool added = false;
+    /* Find free slot in manager */
+    int free_index = -1;
     for (int i = 0; i < SPM_IP_MAX_NAMED_ALLOCATIONS; i++) {
-        if (!meta->named[i].in_use) {
-            strncpy(meta->named[i].name, name, sizeof(meta->named[i].name) - 1);
-            meta->named[i].name[sizeof(meta->named[i].name) - 1] = '\0';
-            meta->named[i].offset = alloc_offset;
-            meta->named[i].size = size;
-            meta->named[i].in_use = 1;
-            meta->used_size += size;
-            added = true;
+        if (!shm_mgr->named_allocations[i].in_use) {
+            free_index = i;
             break;
         }
     }
+    if (free_index < 0) {
+        spm_xp_mutex_unlock(shm_mgr->mutex);
+        return SPM_IP_FAILED; /* No space to track named allocation */
+    }
 
-    if (!added) {
+    /* Allocate process-local memory for named allocation */
+    void* ptr = malloc(size);
+    if (!ptr) {
         spm_xp_mutex_unlock(shm_mgr->mutex);
         return SPM_IP_FAILED;
     }
+    memset(ptr, 0, size);
 
-    /* Mirror used_size back to manager for backwards compatibility with other APIs */
-    shm_mgr->used_size = meta->used_size;
+    /* Store record in manager */
+    strncpy(shm_mgr->named_allocations[free_index].name, name, sizeof(shm_mgr->named_allocations[free_index].name) - 1);
+    shm_mgr->named_allocations[free_index].name[sizeof(shm_mgr->named_allocations[free_index].name) - 1] = '\0';
+    shm_mgr->named_allocations[free_index].address = ptr;
+    shm_mgr->named_allocations[free_index].size = size;
+    shm_mgr->named_allocations[free_index].in_use = true;
+    shm_mgr->named_allocation_count++;
+
+    /* Reflect usage in manager used_size so queries like get_shm_free_size behave sensibly */
+    shm_mgr->used_size += size;
+
     *address = ptr;
-
     spm_xp_mutex_unlock(shm_mgr->mutex);
     return SPM_IP_SUCCESS;
 }
@@ -427,20 +413,26 @@ SPM_IP_API spm_ip_error_t spm_ip_find_address_by_name(spm_ip_shm_mgr_t* shm_mgr,
         return SPM_IP_FAILED;
     }
 
-    /* data_area is where metadata lives */
-    size_t data_area_size = 0;
-    uint8_t* data_area = (uint8_t*)spm_xp_shm_get_ptr(shm_mgr->shm_handle, &data_area_size);
-    if (!data_area) {
-        spm_xp_mutex_unlock(shm_mgr->mutex);
-        return SPM_IP_FAILED;
-    }
-    spm_ip_shared_metadata_t* meta = (spm_ip_shared_metadata_t*)data_area;
-
+    /* First, search manager-local named allocations */
     for (int i = 0; i < SPM_IP_MAX_NAMED_ALLOCATIONS; i++) {
-        if (meta->named[i].in_use && strcmp(meta->named[i].name, name) == 0) {
-            *address = (void*)(data_area + meta->named[i].offset);
+        if (shm_mgr->named_allocations[i].in_use && strcmp(shm_mgr->named_allocations[i].name, name) == 0) {
+            *address = shm_mgr->named_allocations[i].address;
             spm_xp_mutex_unlock(shm_mgr->mutex);
             return SPM_IP_SUCCESS;
+        }
+    }
+
+    /* Fallback: check shared metadata in shared memory for backwards compatibility */
+    size_t data_area_size = 0;
+    uint8_t* data_area = (uint8_t*)spm_xp_shm_get_ptr(shm_mgr->shm_handle, &data_area_size);
+    if (data_area) {
+        spm_ip_shared_metadata_t* meta = (spm_ip_shared_metadata_t*)data_area;
+        for (int i = 0; i < SPM_IP_MAX_NAMED_ALLOCATIONS; i++) {
+            if (meta->named[i].in_use && strcmp(meta->named[i].name, name) == 0) {
+                *address = (void*)(data_area + meta->named[i].offset);
+                spm_xp_mutex_unlock(shm_mgr->mutex);
+                return SPM_IP_SUCCESS;
+            }
         }
     }
 
@@ -458,35 +450,56 @@ SPM_IP_API spm_ip_error_t spm_ip_shm_named_deallocate(spm_ip_shm_mgr_t* shm_mgr,
         return SPM_IP_FAILED;
     }
 
-    /* data_area is where metadata and allocations live */
-    size_t data_area_size = 0;
-    uint8_t* data_area = (uint8_t*)spm_xp_shm_get_ptr(shm_mgr->shm_handle, &data_area_size);
-    if (!data_area) {
-        spm_xp_mutex_unlock(shm_mgr->mutex);
-        return SPM_IP_FAILED;
-    }
-    spm_ip_shared_metadata_t* meta = (spm_ip_shared_metadata_t*)data_area;
-
+    /* First, try manager-local named allocations */
     for (int i = 0; i < SPM_IP_MAX_NAMED_ALLOCATIONS; i++) {
-        if (meta->named[i].in_use && strcmp(meta->named[i].name, name) == 0) {
-            /* Optionally zero memory region to avoid leaving data */
-            if (meta->named[i].size > 0) {
-                void* ptr = (void*)(data_area + meta->named[i].offset);
-                memset(ptr, 0, meta->named[i].size);
+        if (shm_mgr->named_allocations[i].in_use && strcmp(shm_mgr->named_allocations[i].name, name) == 0) {
+            void* ptr = shm_mgr->named_allocations[i].address;
+            size_t freed = shm_mgr->named_allocations[i].size;
+            /* free process-local memory */
+            if (ptr) {
+                memset(ptr, 0, freed);
+                free(ptr);
             }
-            /* mark entry unused and update used_size */
-            size_t freed = meta->named[i].size;
-            meta->named[i].in_use = 0;
-            meta->named[i].offset = 0;
-            meta->named[i].size = 0;
-            meta->named[i].name[0] = '\0';
-            if (meta->used_size >= freed) meta->used_size -= freed;
-            else meta->used_size = 0;
+            /* clear manager record */
+            shm_mgr->named_allocations[i].in_use = false;
+            shm_mgr->named_allocations[i].address = NULL;
+            shm_mgr->named_allocations[i].size = 0;
+            shm_mgr->named_allocations[i].name[0] = '\0';
+            if (shm_mgr->named_allocation_count > 0) shm_mgr->named_allocation_count--;
+            if (shm_mgr->used_size >= freed) shm_mgr->used_size -= freed;
+            else shm_mgr->used_size = 0;
 
-            /* mirror back to manager */
-            shm_mgr->used_size = meta->used_size;
             spm_xp_mutex_unlock(shm_mgr->mutex);
             return SPM_IP_SUCCESS;
+        }
+    }
+
+    /* Fallback: remove from shared metadata if present (backwards compatibility) */
+    size_t data_area_size = 0;
+    uint8_t* data_area = (uint8_t*)spm_xp_shm_get_ptr(shm_mgr->shm_handle, &data_area_size);
+    if (data_area) {
+        spm_ip_shared_metadata_t* meta = (spm_ip_shared_metadata_t*)data_area;
+        for (int i = 0; i < SPM_IP_MAX_NAMED_ALLOCATIONS; i++) {
+            if (meta->named[i].in_use && strcmp(meta->named[i].name, name) == 0) {
+                /* Optionally zero memory region to avoid leaving data */
+                if (meta->named[i].size > 0) {
+                    void* ptr = (void*)(data_area + meta->named[i].offset);
+                    memset(ptr, 0, meta->named[i].size);
+                }
+                /* mark entry unused and update used_size */
+                size_t freed = meta->named[i].size;
+                meta->named[i].in_use = 0;
+                meta->named[i].offset = 0;
+                meta->named[i].size = 0;
+                meta->named[i].name[0] = '\0';
+                if (meta->used_size >= freed) meta->used_size -= freed;
+                else meta->used_size = 0;
+
+                /* mirror back to manager */
+                shm_mgr->used_size = meta->used_size;
+                spm_xp_mutex_unlock(shm_mgr->mutex);
+                return SPM_IP_SUCCESS;
+            }
         }
     }
 
