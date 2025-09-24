@@ -11,8 +11,8 @@ if %ERRORLEVEL% NEQ 0 (
 )
 
 rem Create and switch to build directory (use pushd/popd for safety)
-if not exist "build" mkdir build
-pushd build
+if not exist "win_build" mkdir win_build
+pushd win_build
 
 echo Running CMake configuration...
 
@@ -31,11 +31,11 @@ if %ERRORLEVEL% NEQ 0 (
 )
 
 echo.
-echo Building project (Release)...
-cmake --build . --config Release
+echo Building project (Debug)...
+cmake --build . --config Debug
 if %ERRORLEVEL% NEQ 0 (
-    echo Release build failed. Attempting Debug build...
-    cmake --build . --config Debug
+    echo Debug build failed. Attempting Release build...
+    cmake --build . --config Release
     if %ERRORLEVEL% NEQ 0 (
         echo ERROR: Both Release and Debug builds failed.
         popd

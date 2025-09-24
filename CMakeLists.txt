@@ -58,7 +58,6 @@ set(LIB_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_xp_memory_manager.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_xp_serialization.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_xp_sync_manager.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_xp_complex_data.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_ip_shm.c
 )
 
