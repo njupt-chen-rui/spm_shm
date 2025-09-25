@@ -193,6 +193,69 @@ static uint32_t spm_ip_hash_name(const char* name, size_t length) {
     return hash;
 }
 
+/* Name normalization support
+ *
+ * Provide a small helper to convert a user-supplied canonical name into a
+ * platform-acceptable name for OS-level named objects (shared memory,
+ * semaphores, events, etc.).  The normalization aims to make a single
+ * logical name usable on both POSIX and Windows:
+ *
+ * - POSIX: ensure name starts with '/' and does not contain additional '/'
+ *          characters (replace with '_').
+ * - Windows: avoid '/' characters (replace with '_').
+ *
+ * The function is conservative and maps path-like characters to '_' so that
+ * names like "my/app:channel" can be used cross-platform.
+ */
+#define SPM_IP_MAX_NAME_LEN 255
+
+static bool spm_ip_normalize_name(const char* name, char* out, size_t outlen) {
+    if (!name || !out || outlen == 0) return false;
+    size_t in_len = strlen(name);
+    if (in_len == 0) return false;
+    /* Enforce maximum length (leave room for null terminator) */
+    if (in_len + 2 > outlen) {
+        /* allow for possible leading '/' on POSIX */
+        return false;
+    }
+
+#ifdef _WIN32
+    /* Windows: replace '/' and '\\' with '_' and copy as-is otherwise.
+     * Do not add any prefix so caller can opt-in to "Global\" if desired.
+     */
+    size_t j = 0;
+    for (size_t i = 0; i < in_len && j + 1 < outlen; ++i) {
+        char c = name[i];
+        if (c == '/' || c == '\\') {
+            out[j++] = '_';
+        } else {
+            out[j++] = c;
+        }
+    }
+    out[j] = '\0';
+    return true;
+#else
+    /* POSIX: name must start with '/' and must not contain additional '/' */
+    size_t j = 0;
+    if (name[0] != '/') {
+        /* prepend '/' */
+        if (j + 1 >= outlen) return false;
+        out[j++] = '/';
+    }
+    for (size_t i = 0; i < in_len && j + 1 < outlen; ++i) {
+        char c = name[i];
+        if (c == '/' || c == '\\') {
+            /* replace path separators with '_' to make a single-segment name */
+            out[j++] = '_';
+        } else {
+            out[j++] = c;
+        }
+    }
+    out[j] = '\0';
+    return true;
+#endif
+}
+
 /* simple platform specific wait/wake */
 #ifndef _WIN32
 static void platform_specific_wait(volatile uint32_t* addr, uint32_t val) {
@@ -376,12 +439,11 @@ static void initialize_metadata(struct spm_ip_metadata_header* m, size_t total_s
      */
     m->name_index_offset = sizeof(*m);
     m->name_index_size = (uint32_t)(m->data_offset - m->name_index_offset);
-    /* initial bucket count (power of two) */
-    m->name_bucket_count = 16;
-    if (m->name_bucket_count * sizeof(struct spm_ip_hash_bucket) > m->name_index_size) {
-        /* fallback to whatever fits */
-        m->name_bucket_count = (uint32_t)(m->name_index_size / sizeof(struct spm_ip_hash_bucket));
-        if (m->name_bucket_count < 1) m->name_bucket_count = 1;
+    /* choose bucket count to use the reserved bucket area fully to avoid runtime rehashing */
+    {
+        uint32_t max_buckets = (uint32_t)(m->name_index_size / sizeof(struct spm_ip_hash_bucket));
+        if (max_buckets < 1) max_buckets = 1;
+        m->name_bucket_count = max_buckets;
     }
     m->name_index_count = 0;
     /* zero the reserved bucket area */
@@ -460,16 +522,20 @@ SPM_IP_API spm_ip_error_t spm_ip_create_shm(spm_ip_shm_mgr_t** shm_mgr, const ch
     size_t page = 4096;
     size_t aligned = align_up(size, page);
 #ifdef _WIN32
-    HANDLE h = CreateFileMapping(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (DWORD)aligned, name);
+    char norm_name[SPM_IP_MAX_NAME_LEN+1];
+    if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
+    HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (DWORD)aligned, norm_name);
     if (h == NULL) return SPM_IP_FAILED;
     void* ptr = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0,0,aligned);
     if (ptr == NULL) { CloseHandle(h); return SPM_IP_FAILED; }
 #else
-    int fd = shm_open(name, O_CREAT | O_RDWR | O_EXCL, 0666);
+    char norm_name[SPM_IP_MAX_NAME_LEN+1];
+    if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
+    int fd = shm_open(norm_name, O_CREAT | O_RDWR | O_EXCL, 0666);
     if (fd == -1) return SPM_IP_FAILED;
-    if (ftruncate(fd, aligned) == -1) { close(fd); shm_unlink(name); return SPM_IP_FAILED; }
+    if (ftruncate(fd, aligned) == -1) { close(fd); shm_unlink(norm_name); return SPM_IP_FAILED; }
     void* ptr = mmap(NULL, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (ptr == MAP_FAILED) { close(fd); shm_unlink(name); return SPM_IP_FAILED; }
+    if (ptr == MAP_FAILED) { close(fd); shm_unlink(norm_name); return SPM_IP_FAILED; }
 #endif
     struct spm_ip_metadata_header* metadata = (struct spm_ip_metadata_header*)ptr;
     initialize_metadata(metadata, aligned);
@@ -499,7 +565,9 @@ SPM_IP_API spm_ip_error_t spm_ip_create_shm(spm_ip_shm_mgr_t** shm_mgr, const ch
 SPM_IP_API spm_ip_error_t spm_ip_open_shm(spm_ip_shm_mgr_t** shm_mgr, const char* name) {
     if (shm_mgr==NULL || name==NULL) return SPM_IP_FAILED;
 #ifdef _WIN32
-    HANDLE h = OpenFileMapping(FILE_MAP_ALL_ACCESS, FALSE, name);
+    char norm_name[SPM_IP_MAX_NAME_LEN+1];
+    if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
+    HANDLE h = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, norm_name);
     if (h==NULL) return SPM_IP_FAILED;
     /* size unknown; map entire object by querying info not implemented; assume user knows layout */
     /* Simplified: map first page to read metadata size */
@@ -512,7 +580,9 @@ SPM_IP_API spm_ip_error_t spm_ip_open_shm(spm_ip_shm_mgr_t** shm_mgr, const char
     if (!ptr) { CloseHandle(h); return SPM_IP_FAILED; }
     struct spm_ip_metadata_header* metadata = (struct spm_ip_metadata_header*)ptr;
 #else
-    int fd = shm_open(name, O_RDWR, 0666);
+    char norm_name[SPM_IP_MAX_NAME_LEN+1];
+    if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
+    int fd = shm_open(norm_name, O_RDWR, 0666);
     if (fd==-1) return SPM_IP_FAILED;
     struct stat sb; if (fstat(fd,&sb)==-1) { close(fd); return SPM_IP_FAILED; }
     size_t total = sb.st_size;
@@ -572,7 +642,15 @@ SPM_IP_API spm_ip_error_t spm_ip_destroy_shm(spm_ip_shm_mgr_t** shm_mgr, const c
     if (shm_mgr==NULL || *shm_mgr==NULL) return SPM_IP_FAILED;
     spm_ip_error_t r = spm_ip_delete_shm_mgr(shm_mgr);
 #ifndef _WIN32
-    if (name) shm_unlink(name);
+    if (name) {
+        char norm_name[SPM_IP_MAX_NAME_LEN+1];
+        if (spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) {
+            shm_unlink(norm_name);
+        } else {
+            /* fallback: try original name */
+            shm_unlink(name);
+        }
+    }
 #else
     /* Windows: no explicit unlink; closing handles suffices */
     (void)name;
@@ -662,7 +740,7 @@ SPM_IP_API spm_ip_error_t spm_ip_shm_named_allocate(spm_ip_shm_mgr_t* shm_mgr, c
 
     size_t nl = strlen(name);
     uint32_t hash = spm_ip_hash_name(name, nl);
-    uint32_t bucket_idx = (shm_mgr->metadata->name_bucket_count==0)?0:hash % shm_mgr->metadata->name_bucket_count;
+    uint32_t bucket_idx;
 
     /* Ensure capacity (simple load-factor check). We'll perform rehash under global lock if needed. */
     if (shm_mgr->metadata->name_bucket_count > 0 &&
@@ -713,6 +791,9 @@ SPM_IP_API spm_ip_error_t spm_ip_shm_named_allocate(spm_ip_shm_mgr_t* shm_mgr, c
         }
     }
 
+    /* Recompute bucket index after any possible rehash above so we insert into the
+     * bucket table that is current in metadata. */
+    bucket_idx = (shm_mgr->metadata->name_bucket_count==0)?0:hash % shm_mgr->metadata->name_bucket_count;
     /* allocate data first (so allocator/global lock used for data allocation as before) */
     void* addr;
     if (spm_ip_shm_allocate(shm_mgr, size, &addr) != SPM_IP_SUCCESS) return SPM_IP_FAILED;
@@ -994,7 +1075,9 @@ struct spm_ip_semaphore {
 SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_create(spm_ip_shm_mgr_t* shm_mgr, const char* name, spm_ip_semaphore_t** semaphore, int init_val) {
     if (!shm_mgr || !name || !semaphore) return SPM_IP_FAILED;
 #ifdef _WIN32
-    HANDLE h = CreateSemaphoreA(NULL, init_val, INT_MAX, name);
+    char norm_name[SPM_IP_MAX_NAME_LEN+1];
+    if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
+    HANDLE h = CreateSemaphoreA(NULL, init_val, INT_MAX, norm_name);
     if (!h) return SPM_IP_FAILED;
     struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->handle = h; s->name_offset=0;
     /* register name in registry (object_offset unused for OS semaphores) */
@@ -1003,7 +1086,9 @@ SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_create(spm_ip_shm_mgr_t* shm_mg
     return SPM_IP_SUCCESS;
 #else
     /* POSIX named semaphore */
-    sem_t* sem = sem_open(name, O_CREAT, 0666, init_val);
+    char norm_name[SPM_IP_MAX_NAME_LEN+1];
+    if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
+    sem_t* sem = sem_open(norm_name, O_CREAT, 0666, init_val);
     if (sem == SEM_FAILED) return SPM_IP_FAILED;
     struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->sem = sem; s->name_offset=0;
     register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_SEMAPHORE, name, 0);
@@ -1018,13 +1103,17 @@ SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_find(spm_ip_shm_mgr_t* shm_mgr,
     struct spm_ip_sync_object_entry* e = NULL;
     if (find_sync_object_by_name(shm_mgr, name, &e, NULL) == SPM_IP_SUCCESS) {
 #ifdef _WIN32
-        HANDLE h = OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, FALSE, name);
+        char norm_name[SPM_IP_MAX_NAME_LEN+1];
+        if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
+        HANDLE h = OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, FALSE, norm_name);
         if (!h) return SPM_IP_FAILED;
         struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->handle = h; s->name_offset=0;
         *semaphore = (spm_ip_semaphore_t*)s;
         return SPM_IP_SUCCESS;
 #else
-        sem_t* sem = sem_open(name, 0);
+        char norm_name[SPM_IP_MAX_NAME_LEN+1];
+        if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
+        sem_t* sem = sem_open(norm_name, 0);
         if (sem == SEM_FAILED) return SPM_IP_FAILED;
         struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->sem = sem; s->name_offset=0;
         *semaphore = (spm_ip_semaphore_t*)s;
@@ -1033,17 +1122,25 @@ SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_find(spm_ip_shm_mgr_t* shm_mgr,
     }
     /* fallback: try opening directly */
 #ifdef _WIN32
-    HANDLE h = OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, FALSE, name);
-    if (!h) return SPM_IP_FAILED;
-    struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->handle = h; s->name_offset=0;
-    *semaphore = (spm_ip_semaphore_t*)s;
-    return SPM_IP_SUCCESS;
+    {
+        char norm_name[SPM_IP_MAX_NAME_LEN+1];
+        if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
+        HANDLE h = OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, FALSE, norm_name);
+        if (!h) return SPM_IP_FAILED;
+        struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->handle = h; s->name_offset=0;
+        *semaphore = (spm_ip_semaphore_t*)s;
+        return SPM_IP_SUCCESS;
+    }
 #else
-    sem_t* sem = sem_open(name, 0);
-    if (sem == SEM_FAILED) return SPM_IP_FAILED;
-    struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->sem = sem; s->name_offset=0;
-    *semaphore = (spm_ip_semaphore_t*)s;
-    return SPM_IP_SUCCESS;
+    {
+        char norm_name[SPM_IP_MAX_NAME_LEN+1];
+        if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
+        sem_t* sem = sem_open(norm_name, 0);
+        if (sem == SEM_FAILED) return SPM_IP_FAILED;
+        struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->sem = sem; s->name_offset=0;
+        *semaphore = (spm_ip_semaphore_t*)s;
+        return SPM_IP_SUCCESS;
+    }
 #endif
 }
 
@@ -1101,7 +1198,9 @@ struct spm_ip_condition {
 SPM_IP_API spm_ip_error_t spm_ip_named_condition_create(spm_ip_shm_mgr_t* shm_mgr, const char* name, spm_ip_condition_t** condition) {
     if (!shm_mgr || !name || !condition) return SPM_IP_FAILED;
 #ifdef _WIN32
-    HANDLE h = CreateEventA(NULL, TRUE, FALSE, name);
+    char norm_name[SPM_IP_MAX_NAME_LEN+1];
+    if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
+    HANDLE h = CreateEventA(NULL, TRUE, FALSE, norm_name);
     if (!h) return SPM_IP_FAILED;
     struct spm_ip_condition* c = malloc(sizeof(*c)); c->handle = h; c->name_offset=0;
     register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_COND, name, 0);
@@ -1127,10 +1226,14 @@ SPM_IP_API spm_ip_error_t spm_ip_named_condition_find(spm_ip_shm_mgr_t* shm_mgr,
     if (find_sync_object_by_name(shm_mgr, name, &e, NULL) == SPM_IP_SUCCESS) {
         if (e->type == SPM_IP_SYNC_TYPE_COND) {
 #ifdef _WIN32
-            HANDLE h = OpenEventA(EVENT_ALL_ACCESS, FALSE, name);
-            if (!h) return SPM_IP_FAILED;
-            struct spm_ip_condition* c = malloc(sizeof(*c)); c->handle = h; c->name_offset=0;
-            *condition = (spm_ip_condition_t*)c; return SPM_IP_SUCCESS;
+            {
+                char norm_name[SPM_IP_MAX_NAME_LEN+1];
+                if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
+                HANDLE h = OpenEventA(EVENT_ALL_ACCESS, FALSE, norm_name);
+                if (!h) return SPM_IP_FAILED;
+                struct spm_ip_condition* c = malloc(sizeof(*c)); c->handle = h; c->name_offset=0;
+                *condition = (spm_ip_condition_t*)c; return SPM_IP_SUCCESS;
+            }
 #else
             /* POSIX condition objects in our implementation are not globally discoverable
              * via name unless we stored their offsets; the registry contains entries for named

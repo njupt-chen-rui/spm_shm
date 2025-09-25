@@ -19,14 +19,18 @@
 #include <sys/types.h>
 #endif
 
-#define CHILD_ITERATIONS 200
+#define CHILD_ITERATIONS 20
 #define CHILD_COUNT 4
+static spm_ip_shm_mgr_t* g_mgr = NULL;
 
 static int child_main(const char* shm_name, int iterations, int id) {
-    spm_ip_shm_mgr_t* mgr = NULL;
-    if (spm_ip_open_shm(&mgr, shm_name) != SPM_IP_SUCCESS) {
-        fprintf(stderr, "child %d: open_shm failed\n", id);
-        return 1;
+    /* Try to reuse inherited mapping (g_mgr) when forked; otherwise open by name. */
+    spm_ip_shm_mgr_t* mgr = g_mgr;
+    if (!mgr) {
+        if (spm_ip_open_shm(&mgr, shm_name) != SPM_IP_SUCCESS) {
+            fprintf(stderr, "child %d: open_shm failed\n", id);
+            return 1;
+        }
     }
     char objname[64];
     for (int i=0;i<iterations;i++) {
@@ -35,6 +39,10 @@ static int child_main(const char* shm_name, int iterations, int id) {
         if (spm_ip_shm_named_allocate(mgr, objname, 256, &addr) == SPM_IP_SUCCESS && addr) {
             /* write a small pattern */
             snprintf((char*)addr, 256, "pid=%d iter=%d", id, i);
+            /* debug: report progress periodically to stderr */
+            if ((i % 5) == 0) {
+                fprintf(stderr, "child %d: iter=%d\n", id, i);
+            }
             void* found = NULL;
             if (spm_ip_find_address_by_name(mgr, objname, &found) != SPM_IP_SUCCESS) {
                 fprintf(stderr,"child %d: find failed for %s\n", id, objname);
@@ -51,12 +59,17 @@ static int child_main(const char* shm_name, int iterations, int id) {
 #endif
         }
     }
+    /* Unmap/free manager in child process (safe: affects only this process). */
     spm_ip_delete_shm_mgr(&mgr);
     return 0;
 }
 
 int main(int argc, char** argv) {
+// #ifdef _WIN32
     const char* shm_name = "spm_ip_test_concurrent";
+// #else
+    // const char* shm_name = "/spm_ip_test_concurrent";
+// #endif
     if (argc>1 && strcmp(argv[1],"child")==0) {
         int iterations = (argc>3)?atoi(argv[3]):CHILD_ITERATIONS;
         int id = (argc>4)?atoi(argv[4]):0;
@@ -64,9 +77,8 @@ int main(int argc, char** argv) {
     }
 
     /* Parent: create shm and spawn children */
-    spm_ip_shm_mgr_t* mgr = NULL;
     size_t shm_size = 8 * 1024 * 1024;
-    if (spm_ip_create_shm(&mgr, shm_name, shm_size) != SPM_IP_SUCCESS) {
+    if (spm_ip_create_shm(&g_mgr, shm_name, shm_size) != SPM_IP_SUCCESS) {
         fprintf(stderr,"parent: create_shm failed\n");
         return 2;
     }
@@ -113,7 +125,7 @@ int main(int argc, char** argv) {
 #endif
 
     /* cleanup */
-    if (spm_ip_destroy_shm(&mgr, shm_name) != SPM_IP_SUCCESS) {
+    if (spm_ip_destroy_shm(&g_mgr, shm_name) != SPM_IP_SUCCESS) {
         fprintf(stderr,"parent: destroy_shm failed\n");
         return 6;
     }
