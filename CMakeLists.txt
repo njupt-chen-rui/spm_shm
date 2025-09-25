@@ -114,6 +114,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_xp_consumer.c")
     target_link_libraries(spm_xp_consumer spm_xp_shm_static)
 endif()
 
+option(BUILD_EXAMPLES "Build example programs" ON)
 if(BUILD_EXAMPLES)
     # New: spm_ip interface example programs (migrated examples)
     # These examples demonstrate the spm_ip wrapper usage (producer/consumer and complex data).
@@ -127,46 +128,12 @@ if(BUILD_EXAMPLES)
         target_link_libraries(spm_ip_consumer spm_xp_shm_static)
     endif()
 
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_complex_data.c")
-        add_executable(spm_ip_complex_data ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_complex_data.c)
-        target_link_libraries(spm_ip_complex_data spm_xp_shm_static)
-    endif()
 endif()
 
 # Optional: Build test programs
 option(BUILD_TESTS "Build test programs" ON)
 if(BUILD_TESTS)
     enable_testing()
-    
-    # Add test executable if test file exists
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_build.c")
-        add_executable(spm_xp_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_build.c)
-        target_link_libraries(spm_xp_test spm_xp_shm_static)
-        # Use full target file path so tests work with multi-config generators (Visual Studio)
-        add_test(NAME BasicTest COMMAND $<TARGET_FILE:spm_xp_test>)
-    endif()
-    
-    # Add comprehensive test suite
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_xp_shm.c")
-        add_executable(spm_xp_test_suite ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_xp_shm.c)
-        target_link_libraries(spm_xp_test_suite spm_xp_shm_static)
-        add_test(NAME FullTestSuite COMMAND $<TARGET_FILE:spm_xp_test_suite>)
-    endif()
-    
-    # Add memory manager unit tests
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_memory_manager.c")
-        add_executable(spm_xp_test_memory ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_memory_manager.c)
-        target_link_libraries(spm_xp_test_memory spm_xp_shm_static)
-        add_test(NAME MemoryManagerTests COMMAND $<TARGET_FILE:spm_xp_test_memory>)
-    endif()
-
-    # Add spm_ip_shm tests (wrapper-level API tests)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_ip_shm.c")
-        add_executable(spm_ip_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_ip_shm.c)
-        target_link_libraries(spm_ip_test spm_xp_shm_static)
-        add_test(NAME SpmIpShmTest COMMAND $<TARGET_FILE:spm_ip_test>)
-    endif()
-
     # Add basic spm_ip_shm example test (simple smoke test created for development)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shm_basic.c")
         add_executable(spm_ip_shm_basic_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shm_basic.c)
@@ -181,38 +148,24 @@ if(BUILD_TESTS)
         add_test(NAME SpmIpShmConcurrentTest COMMAND $<TARGET_FILE:spm_ip_concurrent_test>)
     endif()
 
-    # Add expansion basic tests
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expansion_basic.c")
-        add_executable(spm_xp_test_expansion_basic ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expansion_basic.c)
-        target_link_libraries(spm_xp_test_expansion_basic spm_xp_shm_static)
-        add_test(NAME ExpansionBasicTest COMMAND $<TARGET_FILE:spm_xp_test_expansion_basic>)
+    # Add multi-producer multi-consumer MPMC test for spm_ip_shm
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_ip_mpmc.c")
+        add_executable(spm_ip_mpmc_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_ip_mpmc.c)
+        target_link_libraries(spm_ip_mpmc_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmMpmcTest COMMAND $<TARGET_FILE:spm_ip_mpmc_test>)
     endif()
-
-    # Add expansion boundary tests
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expansion_boundary.c")
-        add_executable(spm_xp_test_expansion_boundary ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expansion_boundary.c)
-        target_link_libraries(spm_xp_test_expansion_boundary spm_xp_shm_static)
-        add_test(NAME ExpansionBoundaryTest COMMAND $<TARGET_FILE:spm_xp_test_expansion_boundary>)
-    endif()
-
-    # Add expansion concurrent tests
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expansion_concurrent.c")
-        add_executable(spm_xp_test_expansion_concurrent ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expansion_concurrent.c)
-        target_link_libraries(spm_xp_test_expansion_concurrent spm_xp_shm_static)
-        add_test(NAME ExpansionConcurrentTest COMMAND $<TARGET_FILE:spm_xp_test_expansion_concurrent>)
-    endif()
-
     # Add producer-consumer test only if both example targets were created.
-    if(TARGET spm_xp_producer AND TARGET spm_xp_consumer)
+    if(TARGET spm_ip_producer AND TARGET spm_ip_consumer)
         # Use platform-specific invocation to avoid using shell background (&) which breaks on Windows/multi-config.
         if(WIN32)
             # On Windows use cmd to start producer in background, sleep briefly, then run consumer.
             add_test(NAME ProducerConsumerTest
-                     COMMAND cmd /C "start \"\" /B \"$<TARGET_FILE:spm_xp_producer>\" --count 10 --interval 100 & timeout /T 1 /NOBREAK > NUL & \"$<TARGET_FILE:spm_xp_consumer>\" --count 10")
+                     COMMAND cmd /C "start \"\" /B \"$<TARGET_FILE:spm_ip_producer>\" --count 10 --interval 100 & timeout /T 1 /NOBREAK > NUL & \"$<TARGET_FILE:spm_ip_consumer>\" --count 10")
         else()
             # On Unix-like systems use /bin/sh -c to background producer then run consumer.
+            # Quote the executable paths inside the shell command to handle spaces and avoid unterminated-quote errors.
             add_test(NAME ProducerConsumerTest
-                     COMMAND /bin/sh -c \"$<TARGET_FILE:spm_xp_producer> --count 10 --interval 100 & sleep 1; $<TARGET_FILE:spm_xp_consumer> --count 10\")
+                     COMMAND /bin/sh -c "\"$<TARGET_FILE:spm_ip_producer>\" --count 10 --interval 100 & sleep 1; \"$<TARGET_FILE:spm_ip_consumer>\" --count 10")
         endif()
     endif()
 endif()

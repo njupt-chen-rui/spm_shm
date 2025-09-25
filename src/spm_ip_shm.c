@@ -438,28 +438,64 @@ static void initialize_metadata(struct spm_ip_metadata_header* m, size_t total_s
      * This avoids using allocator for bucket arrays and makes rehashing simpler.
      */
     m->name_index_offset = sizeof(*m);
-    m->name_index_size = (uint32_t)(m->data_offset - m->name_index_offset);
-    /* choose bucket count to use the reserved bucket area fully to avoid runtime rehashing */
+
+    /* Reserve the region between the header and data area for two purposes:
+     *  - name index bucket array (used for named allocations lookup)
+     *  - sync object registry (used for named mutex/semaphore/condition registration)
+     *
+     * Previously the code consumed the entire reserved region for name index which
+     * left zero capacity for the sync registry. Allocate a small portion for the
+     * sync registry (preferred 512 bytes) when possible, otherwise split the region.
+     */
+    uint32_t reserved_region = 0;
+    if (m->data_offset > m->name_index_offset) reserved_region = (uint32_t)(m->data_offset - m->name_index_offset);
+    else reserved_region = 0;
+
+    const uint32_t preferred_sync_capacity = 512; /* bytes reserved for sync registry if available */
+
+    if (reserved_region > preferred_sync_capacity + (uint32_t)sizeof(struct spm_ip_hash_bucket)) {
+        /* leave preferred_sync_capacity for sync registry, use rest for name index */
+        m->sync_obj_capacity = preferred_sync_capacity;
+        m->name_index_size = reserved_region - m->sync_obj_capacity;
+    } else if (reserved_region >= 16) {
+        /* not enough for preferred, reserve 1/8 of region for sync registry */
+        m->sync_obj_capacity = reserved_region / 8;
+        m->name_index_size = reserved_region - m->sync_obj_capacity;
+    } else {
+        /* very small reserved region: use all for name index and leave sync capacity = 0 */
+        m->sync_obj_capacity = 0;
+        m->name_index_size = reserved_region;
+    }
+
+    /* choose bucket count based on the name_index_size */
     {
         uint32_t max_buckets = (uint32_t)(m->name_index_size / sizeof(struct spm_ip_hash_bucket));
         if (max_buckets < 1) max_buckets = 1;
         m->name_bucket_count = max_buckets;
     }
+
     m->name_index_count = 0;
-    /* zero the reserved bucket area */
+    /* zero the reserved bucket area (only the name_index portion) */
     uint8_t* base = (uint8_t*)m;
-    memset(base + m->name_index_offset, 0, m->name_index_size);
+    if (m->name_index_size > 0) {
+        memset(base + m->name_index_offset, 0, m->name_index_size);
+    }
 
     m->name_index_capacity = m->name_index_size;
+
     /* sync object registry starts immediately after the name-index reserved area */
     m->sync_obj_offset = m->name_index_offset + m->name_index_size;
     /* sync_obj_count will record bytes used within the sync registry region */
     m->sync_obj_count = 0;
-    /* capacity is the number of bytes available for sync registry before data_offset */
-    if (m->data_offset > m->sync_obj_offset) {
-        m->sync_obj_capacity = (uint32_t)(m->data_offset - m->sync_obj_offset);
+
+    /* ensure sync_obj_capacity does not exceed the available bytes before data_offset */
+    if (m->sync_obj_capacity > 0) {
+        size_t avail = 0;
+        if (m->data_offset > m->sync_obj_offset) avail = m->data_offset - m->sync_obj_offset;
+        if (m->sync_obj_capacity > (uint32_t)avail) m->sync_obj_capacity = (uint32_t)avail;
     } else {
-        m->sync_obj_capacity = 0;
+        if (m->data_offset > m->sync_obj_offset) m->sync_obj_capacity = (uint32_t)(m->data_offset - m->sync_obj_offset);
+        else m->sync_obj_capacity = 0;
     }
     m->platform_id = 0;
     m->page_size = 4096;
