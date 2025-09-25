@@ -140,6 +140,19 @@ if(BUILD_TESTS)
         target_link_libraries(spm_ip_shm_basic_test spm_xp_shm_static)
         add_test(NAME SpmIpShmBasicTest COMMAND $<TARGET_FILE:spm_ip_shm_basic_test>)
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shm_named_alloc.c")
+        add_executable(spm_shm_named_alloc_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shm_named_alloc.c)
+        target_link_libraries(spm_shm_named_alloc_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmNamedTest COMMAND $<TARGET_FILE:spm_shm_named_alloc_test>)
+    endif()
+
+    # Reuse test: fill shared memory, free half randomly, then try to reallocate
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shm_reuse.c")
+        add_executable(spm_shm_reuse_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shm_reuse.c)
+        target_link_libraries(spm_shm_reuse_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmReuseTest COMMAND $<TARGET_FILE:spm_shm_reuse_test>)
+    endif()
+
 
     # Add concurrent multi-process stress test for spm_ip_shm
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_ip_concurrent.c")
@@ -154,6 +167,28 @@ if(BUILD_TESTS)
         target_link_libraries(spm_ip_mpmc_test spm_xp_shm_static)
         add_test(NAME SpmIpShmMpmcTest COMMAND $<TARGET_FILE:spm_ip_mpmc_test>)
     endif()
+
+    # Add single-process comprehensive interface test
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_all_interfaces.c")
+        add_executable(spm_ip_all_interfaces_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_all_interfaces.c)
+        target_link_libraries(spm_ip_all_interfaces_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmAllInterfacesTest COMMAND $<TARGET_FILE:spm_ip_all_interfaces_test>)
+    endif()
+    
+    # Add multi-process comprehensive interface test (POSIX)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_all_interfaces_mp.c")
+        add_executable(spm_ip_all_interfaces_mp_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_all_interfaces_mp.c)
+        target_link_libraries(spm_ip_all_interfaces_mp_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmAllInterfacesMpTest COMMAND $<TARGET_FILE:spm_ip_all_interfaces_mp_test>)
+    endif()
+    
+    # Add semaphore cross-process tests (POSIX)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_semaphore_crossproc.c")
+        add_executable(spm_ip_semaphore_crossproc_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_semaphore_crossproc.c)
+        target_link_libraries(spm_ip_semaphore_crossproc_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmSemaphoreCrossProcTest COMMAND $<TARGET_FILE:spm_ip_semaphore_crossproc_test>)
+    endif()
+
     # Add producer-consumer test only if both example targets were created.
     if(TARGET spm_ip_producer AND TARGET spm_ip_consumer)
         # Use platform-specific invocation to avoid using shell background (&) which breaks on Windows/multi-config.

@@ -288,13 +288,16 @@ static void acquire_global_lock(spm_ip_shm_mgr_t* mgr) {
     uint32_t expected = 0;
     while (!atomic_compare_exchange_weak((atomic_uint*)mgr->global_lock, &expected, 1)) {
         expected = 0;
+        //fprintf(stderr, "Wait global lock %lu %d offset %lu\n", mgr->global_lock , atomic_load((atomic_uint*)mgr->global_lock), ptr_to_offset(mgr, mgr->global_lock));
         platform_specific_wait(mgr->global_lock, 1);
     }
+    //fprintf(stderr, "Acuqire global lock %lu %d offset %lu\n", mgr->global_lock , atomic_load((atomic_uint*)mgr->global_lock), ptr_to_offset(mgr, mgr->global_lock));
 }
 static void release_global_lock(spm_ip_shm_mgr_t* mgr) {
     if (!mgr || !mgr->global_lock) return;
     atomic_store((atomic_uint*)mgr->global_lock, 0);
     platform_specific_wake(mgr->global_lock, 1);
+    //fprintf(stderr, "Releasing global lock %lu %d offset %lu\n", mgr->global_lock , atomic_load((atomic_uint*)mgr->global_lock), ptr_to_offset(mgr, mgr->global_lock));
 }
 
 /* bucket lock helpers: each bucket has a small uint32_t lock field */
@@ -374,11 +377,42 @@ static bool validate_metadata(struct spm_ip_metadata_header* m) {
 #define SPM_IP_SYNC_TYPE_SEMAPHORE 2
 #define SPM_IP_SYNC_TYPE_COND      3
 
+static spm_ip_error_t find_sync_object_by_name(spm_ip_shm_mgr_t* mgr, const char* name, struct spm_ip_sync_object_entry** entry_out, spm_ip_shm_offset_t* entry_off_out);
 static spm_ip_error_t register_sync_object(spm_ip_shm_mgr_t* mgr, uint32_t type, const char* name, spm_ip_shm_offset_t object_offset) {
     if (!mgr || !mgr->metadata || !name) return SPM_IP_FAILED;
     struct spm_ip_metadata_header* m = mgr->metadata;
     uint32_t nl = (uint32_t)strlen(name);
     uint32_t entry_size = (uint32_t)(sizeof(struct spm_ip_sync_object_entry) + nl + 1);
+
+    /* If an entry already exists for this name, update it if the object_offset is zero.
+     * This handles the case where a previous run or creator inserted a placeholder
+     * entry with object_offset == 0; in that case update the entry so finders in
+     * other processes can see the actual object offset.
+     */
+    struct spm_ip_sync_object_entry* existing = NULL;
+    spm_ip_shm_offset_t existing_off = 0;
+    if (find_sync_object_by_name(mgr, name, &existing, &existing_off) == SPM_IP_SUCCESS) {
+        if (existing->type == type) {
+            if (existing->object_offset == 0 && object_offset != 0) {
+                existing->object_offset = object_offset;
+                m->checksum = calculate_metadata_checksum(m);
+                fprintf(stderr, "register_sync_object: updated existing entry for name='%s' object_offset=%llu at off=%llu\n",
+                        name, (unsigned long long)object_offset, (unsigned long long)existing_off);
+                return SPM_IP_SUCCESS;
+            } else {
+                /* Entry already present with non-zero object_offset; nothing to do. */
+                fprintf(stderr, "register_sync_object: entry already exists for name='%s' object_offset=%llu (no-op)\n",
+                        name, (unsigned long long)existing->object_offset);
+                return SPM_IP_FAILED;
+            }
+        } else {
+            /* Name exists but different type: treat as failure to avoid collision */
+            fprintf(stderr, "register_sync_object: name collision for '%s' existing_type=%u requested_type=%u\n",
+                    name, (unsigned)existing->type, (unsigned)type);
+            return SPM_IP_FAILED;
+        }
+    }
+
     if (entry_size > m->sync_obj_capacity) return SPM_IP_FAILED;
     if (m->sync_obj_count + entry_size > m->sync_obj_capacity) return SPM_IP_FAILED;
     uint8_t* base = (uint8_t*)mgr->base_address;
@@ -392,6 +426,9 @@ static spm_ip_error_t register_sync_object(spm_ip_shm_mgr_t* mgr, uint32_t type,
     nbuf[nl] = '\0';
     m->sync_obj_count += entry_size;
     m->checksum = calculate_metadata_checksum(m);
+    /* Debug: log registry insert for easier diagnosis in multi-process tests */
+    fprintf(stderr, "register_sync_object: type=%u name='%s' object_offset=%llu sync_obj_count=%u\n",
+            (unsigned)type, name, (unsigned long long)e->object_offset, (unsigned)m->sync_obj_count);
     return SPM_IP_SUCCESS;
 }
 
@@ -401,18 +438,32 @@ static spm_ip_error_t find_sync_object_by_name(spm_ip_shm_mgr_t* mgr, const char
     uint8_t* base = (uint8_t*)mgr->base_address;
     uint32_t used = m->sync_obj_count;
     uint32_t pos = 0;
+
+    /* Debug: print registry summary for diagnosis */
+    fprintf(stderr, "find_sync_object_by_name: name='%s' sync_obj_offset=%llu sync_obj_count=%u sync_obj_capacity=%u\n",
+            name, (unsigned long long)m->sync_obj_offset, (unsigned)m->sync_obj_count, (unsigned)m->sync_obj_capacity);
+
     while (pos + sizeof(struct spm_ip_sync_object_entry) <= used) {
         struct spm_ip_sync_object_entry* e = (struct spm_ip_sync_object_entry*)(base + m->sync_obj_offset + pos);
         uint32_t nl = e->name_length;
-        if (pos + sizeof(struct spm_ip_sync_object_entry) + nl + 1 > used) break;
+        if (pos + sizeof(struct spm_ip_sync_object_entry) + nl + 1 > used) {
+            fprintf(stderr, "find_sync_object_by_name: truncated entry at pos=%u (nl=%u) used=%u\n", pos, nl, used);
+            break;
+        }
         char* nbuf = (char*)(e + 1);
+        fprintf(stderr, "find_sync_object_by_name: entry pos=%u name='%s' type=%u object_offset=%llu\n",
+                pos, nbuf, (unsigned)e->type, (unsigned long long)e->object_offset);
+
         if (nl == strlen(name) && memcmp(nbuf, name, nl) == 0) {
             if (entry_off_out) *entry_off_out = (spm_ip_shm_offset_t)(m->sync_obj_offset + pos);
             *entry_out = e;
+            fprintf(stderr, "find_sync_object_by_name: matched name='%s' at pos=%u (object_offset=%llu)\n",
+                    name, pos, (unsigned long long)e->object_offset);
             return SPM_IP_SUCCESS;
         }
         pos += (uint32_t)(sizeof(struct spm_ip_sync_object_entry) + nl + 1);
     }
+    fprintf(stderr, "find_sync_object_by_name: not found name='%s'\n", name);
     return SPM_IP_FAILED;
 }
 
@@ -436,8 +487,12 @@ static void initialize_metadata(struct spm_ip_metadata_header* m, size_t total_s
 
     /* Reserve region between header and data area for name-index buckets and sync directory.
      * This avoids using allocator for bucket arrays and makes rehashing simpler.
+     *
+     * Place a small global_lock immediately after the metadata header (created by
+     * the manager). To avoid overlapping the global_lock with the name-index bucket
+     * array we start the name_index region after the global_lock (4 bytes).
      */
-    m->name_index_offset = sizeof(*m);
+    m->name_index_offset = sizeof(*m) + (uint32_t)sizeof(uint32_t);
 
     /* Reserve the region between the header and data area for two purposes:
      *  - name index bucket array (used for named allocations lookup)
@@ -580,7 +635,7 @@ SPM_IP_API spm_ip_error_t spm_ip_create_shm(spm_ip_shm_mgr_t** shm_mgr, const ch
 #ifdef _WIN32
         UnmapViewOfFile(ptr); CloseHandle(h);
 #else
-        munmap(ptr, aligned); close(fd); shm_unlink(name);
+        munmap(ptr, aligned); close(fd); shm_unlink(norm_name);
 #endif
         return SPM_IP_FAILED;
     }
@@ -709,14 +764,10 @@ SPM_IP_API spm_ip_error_t spm_ip_shm_allocate(spm_ip_shm_mgr_t* shm_mgr, const s
     size_t actual = size + sizeof(struct spm_ip_block_header) + sizeof(struct spm_ip_block_footer);
     actual = align_up(actual, SPM_IP_MIN_ALLOC_GRANULARITY);
     /* acquire global lock */
-    uint32_t expected=0;
-    while (!atomic_compare_exchange_weak((atomic_uint*)shm_mgr->global_lock, &expected, 1)) {
-        expected=0;
-        platform_specific_wait(shm_mgr->global_lock, 1);
-    }
+    acquire_global_lock(shm_mgr);
     struct spm_ip_block_header* blk = find_free_block(shm_mgr, actual);
     if (!blk) {
-        atomic_store((atomic_uint*)shm_mgr->global_lock, 0);
+        release_global_lock(shm_mgr);
         return SPM_IP_FAILED;
     }
     split_block_if_needed(shm_mgr, blk, actual);
@@ -728,9 +779,9 @@ SPM_IP_API spm_ip_error_t spm_ip_shm_allocate(spm_ip_shm_mgr_t* shm_mgr, const s
     shm_mgr->metadata->allocated_size += blk->size;
     shm_mgr->metadata->alloc_count++;
     shm_mgr->metadata->checksum = calculate_metadata_checksum(shm_mgr->metadata);
-    atomic_store((atomic_uint*)shm_mgr->global_lock, 0);
-    platform_specific_wake(shm_mgr->global_lock, 1);
+    release_global_lock(shm_mgr);
     *address = (void*)((uintptr_t)blk + sizeof(*blk));
+    fprintf(stderr, "Allocated %zu bytes at %p (block size %u)\n", size, *address, blk->size);
     return SPM_IP_SUCCESS;
 }
 
@@ -765,7 +816,12 @@ SPM_IP_API spm_ip_error_t spm_ip_shm_deallocate(spm_ip_shm_mgr_t* shm_mgr, void*
 
 /* name index helpers: simplistic implementation within metadata area */
 static struct spm_ip_hash_bucket* get_bucket(spm_ip_shm_mgr_t* mgr, uint32_t idx) {
-    if (mgr->metadata->name_bucket_count==0) return NULL;
+    if (!mgr || !mgr->metadata) return NULL;
+    if (mgr->metadata->name_bucket_count == 0) return NULL;
+    /* compute how many buckets actually fit into the reserved name_index_size */
+    uint32_t max_buckets = (uint32_t)(mgr->metadata->name_index_size / sizeof(struct spm_ip_hash_bucket));
+    if (max_buckets == 0) return NULL;
+    if (idx >= max_buckets) return NULL; /* defensive: index out of physical range */
     uintptr_t base = (uintptr_t)mgr->base_address + mgr->metadata->name_index_offset;
     struct spm_ip_hash_bucket* buckets = (void*)base;
     return &buckets[idx];
@@ -827,9 +883,6 @@ SPM_IP_API spm_ip_error_t spm_ip_shm_named_allocate(spm_ip_shm_mgr_t* shm_mgr, c
         }
     }
 
-    /* Recompute bucket index after any possible rehash above so we insert into the
-     * bucket table that is current in metadata. */
-    bucket_idx = (shm_mgr->metadata->name_bucket_count==0)?0:hash % shm_mgr->metadata->name_bucket_count;
     /* allocate data first (so allocator/global lock used for data allocation as before) */
     void* addr;
     if (spm_ip_shm_allocate(shm_mgr, size, &addr) != SPM_IP_SUCCESS) return SPM_IP_FAILED;
@@ -850,12 +903,58 @@ SPM_IP_API spm_ip_error_t spm_ip_shm_named_allocate(spm_ip_shm_mgr_t* shm_mgr, c
     memcpy(nbuf, name, nl+1);
     node->checksum = calculate_checksum_bytes(node, sizeof(*node) + nl +1);
 
-    /* insert into bucket using bucket-level lock */
+    /* Recompute bucket index now that allocations are complete and any concurrent
+     * rehash may have finished. If no buckets are available fail safely and roll
+     * back the allocations to avoid dereferencing a NULL bucket pointer.
+     */
+    if (shm_mgr->metadata->name_bucket_count == 0) {
+        /* rollback allocations */
+        spm_ip_shm_deallocate(shm_mgr, addr);
+        spm_ip_shm_deallocate(shm_mgr, node);
+        return SPM_IP_FAILED;
+    }
+    bucket_idx = hash % shm_mgr->metadata->name_bucket_count;
+
+    /* insert into bucket using bucket-level lock (with defensive bounds checks) */
     struct spm_ip_hash_bucket* b = get_bucket(shm_mgr, bucket_idx);
-    bucket_lock(shm_mgr, b);
-    node->next_offset = b->head_offset;
-    b->head_offset = ptr_to_offset(shm_mgr, node);
-    bucket_unlock(b);
+    if (!b) {
+        /* defensive: rollback if bucket pointer invalid */
+        spm_ip_shm_deallocate(shm_mgr, addr);
+        spm_ip_shm_deallocate(shm_mgr, node);
+        return SPM_IP_FAILED;
+    }
+
+    /* Ensure the bucket pointer actually lies inside the reserved name-index region.
+     * This prevents a corrupted bucket index or bad metadata from causing writes that
+     * overlap the global_lock or other metadata fields.
+     */
+    {
+        uintptr_t nb_base = (uintptr_t)shm_mgr->base_address + shm_mgr->metadata->name_index_offset;
+        uintptr_t nb_end = nb_base + shm_mgr->metadata->name_index_size;
+        if ((uintptr_t)b < nb_base || ((uintptr_t)b + sizeof(*b)) > nb_end) {
+            /* rollback allocations */
+            spm_ip_shm_deallocate(shm_mgr, addr);
+            spm_ip_shm_deallocate(shm_mgr, node);
+            return SPM_IP_FAILED;
+        }
+    }
+
+    /* Validate the node offset lies in the data region before storing it into the bucket. */
+    {
+        spm_ip_shm_offset_t node_off = ptr_to_offset(shm_mgr, node);
+        if (node_off < shm_mgr->metadata->data_offset || node_off >= shm_mgr->size) {
+            spm_ip_shm_deallocate(shm_mgr, addr);
+            spm_ip_shm_deallocate(shm_mgr, node);
+            return SPM_IP_FAILED;
+        }
+
+        bucket_lock(shm_mgr, b);
+        node->next_offset = b->head_offset;
+        b->head_offset = node_off;
+        /* Maintain bucket count for bookkeeping */
+        b->count++;
+        bucket_unlock(b);
+    }
 
     shm_mgr->metadata->name_index_count++;
     shm_mgr->metadata->checksum = calculate_metadata_checksum(shm_mgr->metadata);
@@ -871,10 +970,12 @@ SPM_IP_API spm_ip_error_t spm_ip_find_address_by_name(spm_ip_shm_mgr_t* shm_mgr,
     if (shm_mgr->metadata->name_bucket_count==0) return SPM_IP_FAILED;
     uint32_t bucket = hash % shm_mgr->metadata->name_bucket_count;
     struct spm_ip_hash_bucket* b = get_bucket(shm_mgr, bucket);
+    if (!b) return SPM_IP_FAILED; /* defensive: invalid bucket pointer */
     bucket_lock(shm_mgr, b);
     uint64_t off = b->head_offset;
     while (off) {
         struct spm_ip_hash_node* node = offset_to_ptr(shm_mgr, off);
+        if (!node) break;
         char* nbuf = (char*)(node +1);
         if (node->name_length==nl && memcmp(nbuf, name, nl)==0) {
             void* addr = offset_to_ptr(shm_mgr, node->data_offset);
@@ -895,10 +996,12 @@ SPM_IP_API spm_ip_error_t spm_ip_shm_named_deallocate(spm_ip_shm_mgr_t* shm_mgr,
     uint32_t hash = spm_ip_hash_name(name, nl);
     uint32_t bucket = hash % shm_mgr->metadata->name_bucket_count;
     struct spm_ip_hash_bucket* b = get_bucket(shm_mgr, bucket);
+    if (!b) return SPM_IP_FAILED; /* defensive */
     bucket_lock(shm_mgr, b);
     uint64_t prev = 0; uint64_t cur = b->head_offset;
     while (cur) {
         struct spm_ip_hash_node* node = offset_to_ptr(shm_mgr, cur);
+        if (!node) break;
         char* nbuf = (char*)(node+1);
         uint64_t next = node->next_offset;
         if (node->name_length==nl && memcmp(nbuf,name,nl)==0) {
@@ -906,7 +1009,7 @@ SPM_IP_API spm_ip_error_t spm_ip_shm_named_deallocate(spm_ip_shm_mgr_t* shm_mgr,
             if (prev==0) b->head_offset = next;
             else {
                 struct spm_ip_hash_node* pnode = offset_to_ptr(shm_mgr, prev);
-                pnode->next_offset = next;
+                if (pnode) pnode->next_offset = next;
             }
             bucket_unlock(b);
             /* free data */
@@ -965,7 +1068,7 @@ SPM_IP_API spm_ip_error_t spm_ip_named_mutex_create(spm_ip_shm_mgr_t* shm_mgr, c
     size_t n = strlen(name);
     size_t sz = sizeof(struct spm_ip_mutex) + n +1;
     void* mem;
-    if (spm_ip_shm_allocate(shm_mgr, sz - sizeof(struct spm_ip_block_header) - sizeof(struct spm_ip_block_footer), &mem) != SPM_IP_SUCCESS) return SPM_IP_FAILED;
+    if (spm_ip_shm_allocate(shm_mgr, sz, &mem) != SPM_IP_SUCCESS) return SPM_IP_FAILED;
     struct spm_ip_mutex* m = (struct spm_ip_mutex*)mem;
     memset(m,0,sizeof(*m));
     char* s = (char*)(m+1);
@@ -1098,12 +1201,19 @@ SPM_IP_API spm_ip_error_t spm_ip_mutex_unlock(spm_ip_mutex_t* mutex) {
     return SPM_IP_SUCCESS;
 }
 
-/* Semaphore and condition: simplified wrappers using OS primitives where possible */
+/* Semaphore and condition: support two backends on POSIX:
+ *  - inline sem_t stored in shared memory (sem_init with pshared=1)
+ *  - OS-named semaphore via sem_open -> sem_t*
+ *
+ * The struct stores a pointer for sem_open backend (sem_ptr != NULL) and an
+ * inline sem object for the shared-memory backend (sem_ptr == NULL).
+ */
 struct spm_ip_semaphore {
 #ifdef _WIN32
     HANDLE handle;
 #else
-    sem_t* sem;
+    sem_t* sem_ptr;   /* non-NULL when using sem_open-backed semaphore */
+    sem_t  sem_inline;/* inline semaphore (used when sem_ptr == NULL) */
 #endif
     uint64_t name_offset;
 };
@@ -1121,13 +1231,30 @@ SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_create(spm_ip_shm_mgr_t* shm_mg
     *semaphore = (spm_ip_semaphore_t*)s;
     return SPM_IP_SUCCESS;
 #else
-    /* POSIX named semaphore */
-    char norm_name[SPM_IP_MAX_NAME_LEN+1];
-    if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
-    sem_t* sem = sem_open(norm_name, O_CREAT, 0666, init_val);
-    if (sem == SEM_FAILED) return SPM_IP_FAILED;
-    struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->sem = sem; s->name_offset=0;
-    register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_SEMAPHORE, name, 0);
+    /* POSIX: allocate shared-memory inline semaphore */
+    size_t n = strlen(name);
+    size_t sz = sizeof(struct spm_ip_semaphore) + n + 1;
+    void* mem;
+    /* Allocate raw bytes from shared allocator */
+    if (spm_ip_shm_allocate(shm_mgr, sz, &mem) != SPM_IP_SUCCESS) {
+        return SPM_IP_FAILED;
+    }
+    struct spm_ip_semaphore* s = (struct spm_ip_semaphore*)mem;
+    /* Initialize inline semaphore in shared memory with pshared = 1 */
+    if (sem_init(&s->sem_inline, 1, (unsigned)init_val) != 0) {
+        /* rollback allocation */
+        spm_ip_shm_deallocate(shm_mgr, mem);
+        return SPM_IP_FAILED;
+    }
+    /* indicate inline backend */
+    s->sem_ptr = NULL;
+    char* sname = (char*)(s + 1);
+    memcpy(sname, name, n + 1);
+    s->name_offset = ptr_to_offset(shm_mgr, s);
+    /* register into sync-object registry with object_offset pointing to the shared object */
+    register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_SEMAPHORE, name, s->name_offset);
+    fprintf(stderr, "named_semaphore_create: name='%s' object_offset=%llu mem_ptr=%p init_val=%d (inline)\n",
+            name, (unsigned long long)s->name_offset, (void*)s, init_val);
     *semaphore = (spm_ip_semaphore_t*)s;
     return SPM_IP_SUCCESS;
 #endif
@@ -1138,46 +1265,57 @@ SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_find(spm_ip_shm_mgr_t* shm_mgr,
     /* consult registry first */
     struct spm_ip_sync_object_entry* e = NULL;
     if (find_sync_object_by_name(shm_mgr, name, &e, NULL) == SPM_IP_SUCCESS) {
+        fprintf(stderr, "named_semaphore_find: registry hit for name='%s' type=%u object_offset=%llu\n",
+                name, (unsigned)e->type, (unsigned long long)e->object_offset);
+        if (e->type == SPM_IP_SYNC_TYPE_SEMAPHORE) {
 #ifdef _WIN32
-        char norm_name[SPM_IP_MAX_NAME_LEN+1];
-        if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
-        HANDLE h = OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, FALSE, norm_name);
-        if (!h) return SPM_IP_FAILED;
-        struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->handle = h; s->name_offset=0;
-        *semaphore = (spm_ip_semaphore_t*)s;
-        return SPM_IP_SUCCESS;
+            char norm_name[SPM_IP_MAX_NAME_LEN+1];
+            if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
+            HANDLE h = OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, FALSE, norm_name);
+            if (!h) return SPM_IP_FAILED;
+            struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->handle = h; s->name_offset=0;
+            *semaphore = (spm_ip_semaphore_t*)s;
+            return SPM_IP_SUCCESS;
 #else
-        char norm_name[SPM_IP_MAX_NAME_LEN+1];
-        if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
-        sem_t* sem = sem_open(norm_name, 0);
-        if (sem == SEM_FAILED) return SPM_IP_FAILED;
-        struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->sem = sem; s->name_offset=0;
-        *semaphore = (spm_ip_semaphore_t*)s;
-        return SPM_IP_SUCCESS;
+            if (e->object_offset != 0) {
+                /* Return pointer to the semaphore object stored in shared memory */
+                void* p = offset_to_ptr(shm_mgr, (spm_ip_shm_offset_t)e->object_offset);
+                if (!p) {
+                    fprintf(stderr, "named_semaphore_find: offset_to_ptr returned NULL for offset=%llu\n", (unsigned long long)e->object_offset);
+                    return SPM_IP_FAILED;
+                }
+                struct spm_ip_semaphore* s = (struct spm_ip_semaphore*)p;
+                fprintf(stderr, "named_semaphore_find: returning inline sem at %p (name_offset=%llu)\n", p, (unsigned long long)e->object_offset);
+                *semaphore = (spm_ip_semaphore_t*)p;
+                return SPM_IP_SUCCESS;
+            } else {
+                /* Registry entry present but object_offset==0: fall back to OS-named semaphore via sem_open */
+                char norm_name[SPM_IP_MAX_NAME_LEN+1];
+                if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
+                sem_t* sem = sem_open(norm_name, 0);
+                if (sem != SEM_FAILED) {
+                    struct spm_ip_semaphore* s = malloc(sizeof(*s));
+                    if (!s) {
+                        sem_close(sem);
+                        return SPM_IP_FAILED;
+                    }
+                    s->sem_ptr = sem;
+                    s->name_offset = 0;
+                    fprintf(stderr, "named_semaphore_find: falling back to sem_open for name='%s', sem=%p\n", name, (void*)sem);
+                    *semaphore = (spm_ip_semaphore_t*)s;
+                    return SPM_IP_SUCCESS;
+                } else {
+                    fprintf(stderr, "named_semaphore_find: sem_open fallback failed for name='%s'\n", name);
+                    return SPM_IP_FAILED;
+                }
+            }
 #endif
+        }
+    } else {
+        fprintf(stderr, "named_semaphore_find: registry miss for name='%s'\n", name);
     }
-    /* fallback: try opening directly */
-#ifdef _WIN32
-    {
-        char norm_name[SPM_IP_MAX_NAME_LEN+1];
-        if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
-        HANDLE h = OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, FALSE, norm_name);
-        if (!h) return SPM_IP_FAILED;
-        struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->handle = h; s->name_offset=0;
-        *semaphore = (spm_ip_semaphore_t*)s;
-        return SPM_IP_SUCCESS;
-    }
-#else
-    {
-        char norm_name[SPM_IP_MAX_NAME_LEN+1];
-        if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
-        sem_t* sem = sem_open(norm_name, 0);
-        if (sem == SEM_FAILED) return SPM_IP_FAILED;
-        struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->sem = sem; s->name_offset=0;
-        *semaphore = (spm_ip_semaphore_t*)s;
-        return SPM_IP_SUCCESS;
-    }
-#endif
+    /* not found in registry or unsupported case */
+    return SPM_IP_FAILED;
 }
 
 SPM_IP_API spm_ip_error_t spm_ip_semaphore_post(spm_ip_semaphore_t* semaphore) {
@@ -1188,7 +1326,8 @@ SPM_IP_API spm_ip_error_t spm_ip_semaphore_post(spm_ip_semaphore_t* semaphore) {
     return SPM_IP_SUCCESS;
 #else
     struct spm_ip_semaphore* s = (void*)semaphore;
-    if (sem_post(s->sem)==0) return SPM_IP_SUCCESS;
+    sem_t* target = s->sem_ptr ? s->sem_ptr : &s->sem_inline;
+    if (sem_post(target) == 0) return SPM_IP_SUCCESS;
     return SPM_IP_FAILED;
 #endif
 }
@@ -1201,7 +1340,8 @@ SPM_IP_API spm_ip_error_t spm_ip_semaphore_wait(spm_ip_semaphore_t* semaphore) {
     return (r==WAIT_OBJECT_0)?SPM_IP_SUCCESS:SPM_IP_FAILED;
 #else
     struct spm_ip_semaphore* s=(void*)semaphore;
-    return (sem_wait(s->sem)==0)?SPM_IP_SUCCESS:SPM_IP_FAILED;
+    sem_t* target = s->sem_ptr ? s->sem_ptr : &s->sem_inline;
+    return (sem_wait(target) == 0) ? SPM_IP_SUCCESS : SPM_IP_FAILED;
 #endif
 }
 
@@ -1214,7 +1354,8 @@ SPM_IP_API spm_ip_error_t spm_ip_semaphore_try_wait(spm_ip_semaphore_t* semaphor
     return SPM_IP_SUCCESS;
 #else
     struct spm_ip_semaphore* s=(void*)semaphore;
-    int r = sem_trywait(s->sem);
+    sem_t* target = s->sem_ptr ? s->sem_ptr : &s->sem_inline;
+    int r = sem_trywait(target);
     *success = (r==0);
     return SPM_IP_SUCCESS;
 #endif
