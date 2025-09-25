@@ -53,19 +53,13 @@ set(LIB_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/spm_ip_shm.h
 )
 
-set(LIB_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_xp_shm_common.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_xp_memory_manager.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_xp_serialization.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_xp_sync_manager.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_ip_shm.c
-)
+# Collect C sources under src/ to avoid hard-failing when some example/common files are absent.
+file(GLOB LIB_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/*.c")
+list(REMOVE_DUPLICATES LIB_SOURCES)
 
-# Platform-specific sources
-if(WIN32)
-    list(APPEND LIB_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_xp_shm_windows.c)
-else()
-    list(APPEND LIB_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_xp_shm_posix.c)
+# Ensure required IP shim implementation exists.
+if (NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/spm_ip_shm.c")
+    message(FATAL_ERROR "Required source ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_ip_shm.c not found")
 endif()
 
 # Create static library
@@ -109,11 +103,16 @@ if(WIN32)
 endif()
 
 # Build executables
-add_executable(spm_xp_producer ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_xp_producer.c)
-target_link_libraries(spm_xp_producer spm_xp_shm_static)
-
-add_executable(spm_xp_consumer ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_xp_consumer.c)
-target_link_libraries(spm_xp_consumer spm_xp_shm_static)
+# Producer/consumer examples: only add when the example sources exist.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_xp_producer.c")
+    add_executable(spm_xp_producer ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_xp_producer.c)
+    target_link_libraries(spm_xp_producer spm_xp_shm_static)
+endif()
+ 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_xp_consumer.c")
+    add_executable(spm_xp_consumer ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_xp_consumer.c)
+    target_link_libraries(spm_xp_consumer spm_xp_shm_static)
+endif()
 
 if(BUILD_EXAMPLES)
     # New: spm_ip interface example programs (migrated examples)
@@ -168,6 +167,20 @@ if(BUILD_TESTS)
         add_test(NAME SpmIpShmTest COMMAND $<TARGET_FILE:spm_ip_test>)
     endif()
 
+    # Add basic spm_ip_shm example test (simple smoke test created for development)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shm_basic.c")
+        add_executable(spm_ip_shm_basic_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shm_basic.c)
+        target_link_libraries(spm_ip_shm_basic_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmBasicTest COMMAND $<TARGET_FILE:spm_ip_shm_basic_test>)
+    endif()
+
+    # Add concurrent multi-process stress test for spm_ip_shm
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_ip_concurrent.c")
+        add_executable(spm_ip_concurrent_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_ip_concurrent.c)
+        target_link_libraries(spm_ip_concurrent_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmConcurrentTest COMMAND $<TARGET_FILE:spm_ip_concurrent_test>)
+    endif()
+
     # Add expansion basic tests
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expansion_basic.c")
         add_executable(spm_xp_test_expansion_basic ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expansion_basic.c)
@@ -189,16 +202,18 @@ if(BUILD_TESTS)
         add_test(NAME ExpansionConcurrentTest COMMAND $<TARGET_FILE:spm_xp_test_expansion_concurrent>)
     endif()
 
-    # Add producer-consumer test
-    # Use platform-specific invocation to avoid using shell background (&) which breaks on Windows/multi-config.
-    if(WIN32)
-        # On Windows use cmd to start producer in background, sleep briefly, then run consumer.
-        add_test(NAME ProducerConsumerTest
-                 COMMAND cmd /C "start \"\" /B \"$<TARGET_FILE:spm_xp_producer>\" --count 10 --interval 100 & timeout /T 1 /NOBREAK > NUL & \"$<TARGET_FILE:spm_xp_consumer>\" --count 10")
-    else()
-        # On Unix-like systems use /bin/sh -c to background producer then run consumer.
-        add_test(NAME ProducerConsumerTest
-                 COMMAND /bin/sh -c \"$<TARGET_FILE:spm_xp_producer> --count 10 --interval 100 & sleep 1; $<TARGET_FILE:spm_xp_consumer> --count 10\")
+    # Add producer-consumer test only if both example targets were created.
+    if(TARGET spm_xp_producer AND TARGET spm_xp_consumer)
+        # Use platform-specific invocation to avoid using shell background (&) which breaks on Windows/multi-config.
+        if(WIN32)
+            # On Windows use cmd to start producer in background, sleep briefly, then run consumer.
+            add_test(NAME ProducerConsumerTest
+                     COMMAND cmd /C "start \"\" /B \"$<TARGET_FILE:spm_xp_producer>\" --count 10 --interval 100 & timeout /T 1 /NOBREAK > NUL & \"$<TARGET_FILE:spm_xp_consumer>\" --count 10")
+        else()
+            # On Unix-like systems use /bin/sh -c to background producer then run consumer.
+            add_test(NAME ProducerConsumerTest
+                     COMMAND /bin/sh -c \"$<TARGET_FILE:spm_xp_producer> --count 10 --interval 100 & sleep 1; $<TARGET_FILE:spm_xp_consumer> --count 10\")
+        endif()
     endif()
 endif()
 
@@ -232,8 +247,15 @@ if(BUILD_EXAMPLES)
 endif()
 
 # Installation rules
-install(TARGETS spm_xp_shm_static spm_xp_shm_shared
-        spm_xp_producer spm_xp_consumer
+# Install library targets and any example targets that were actually built.
+set(_INSTALL_TARGETS spm_xp_shm_static spm_xp_shm_shared)
+if (TARGET spm_xp_producer)
+    list(APPEND _INSTALL_TARGETS spm_xp_producer)
+endif()
+if (TARGET spm_xp_consumer)
+    list(APPEND _INSTALL_TARGETS spm_xp_consumer)
+endif()
+install(TARGETS ${_INSTALL_TARGETS}
         EXPORT XPlatformSHMTargets
         RUNTIME DESTINATION bin
         LIBRARY DESTINATION lib
@@ -333,4 +355,3 @@ message(STATUS "  Build type: ${CMAKE_BUILD_TYPE}")
 message(STATUS "  Install prefix: ${CMAKE_INSTALL_PREFIX}")
 message(STATUS "  Build tests: ${BUILD_TESTS}")
 message(STATUS "  Build examples: ${BUILD_EXAMPLES}")
-message(STATUS "")

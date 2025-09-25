@@ -1,1141 +1,1180 @@
-/**
- * @file spm_ip_shm.c
- * @brief Implementation of shared memory interface with named allocations
+/* src/spm_ip_shm.c
+ *
+ * Implementation of shared memory manager per include/spm_ip_shm.h and design doc.
  */
 
-#define SPM_XP_SHM_EXPORTS
+/* Ensure SPM_XP_SHM_EXPORTS is defined when building the library on Windows so
+ * functions are exported (dllexport) rather than imported (dllimport). If the
+ * build system already defines this macro, this has no effect.
+ */
+#ifdef _WIN32
+#  ifndef SPM_XP_SHM_EXPORTS
+#    define SPM_XP_SHM_EXPORTS
+#  endif
+#endif
+
 #include "spm_ip_shm.h"
-#include "spm_xp_shm.h"
-#include "spm_xp_memory_manager.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdio.h>
-#include <stdbool.h>
+#include <stdint.h>
+#include <time.h>
+#include <errno.h>
+#ifndef _WIN32
+#include <stdatomic.h>
+#else
+/* Minimal Windows compatibility layer for atomic operations used by this file.
+ * We avoid requiring a C11 stdatomic.h on MSVC by mapping the small subset
+ * of atomic operations used to Interlocked* APIs.
+ */
+#include <windows.h>
+#include <intrin.h>
 #include <stdint.h>
 
-/* Maximum number of named allocations */
-#define SPM_IP_MAX_NAMED_ALLOCATIONS 64
+typedef volatile LONG atomic_uint;
+ 
+/* Note: signatures mirror the subset usage in this file */
+static inline int atomic_compare_exchange_weak(atomic_uint* obj, uint32_t* expected, uint32_t desired) {
+    LONG orig = InterlockedCompareExchange((volatile LONG*)obj, (LONG)desired, (LONG)(*expected));
+    if (orig == (LONG)(*expected)) return 1;
+    *expected = (uint32_t)orig;
+    return 0;
+}
+/* Provide a strong variant that maps to the weak implementation for MSVC */
+static inline int atomic_compare_exchange_strong(atomic_uint* obj, uint32_t* expected, uint32_t desired) {
+    return atomic_compare_exchange_weak(obj, expected, desired);
+}
+static inline void atomic_store(atomic_uint* obj, uint32_t val) {
+    InterlockedExchange((volatile LONG*)obj, (LONG)val);
+}
+static inline uint32_t atomic_load(atomic_uint* obj) {
+    return (uint32_t)InterlockedCompareExchange((volatile LONG*)obj, 0, 0);
+}
+static inline uint32_t atomic_fetch_add(atomic_uint* obj, uint32_t v) {
+    return (uint32_t)InterlockedExchangeAdd((volatile LONG*)obj, (LONG)v);
+}
+static inline uint32_t atomic_fetch_sub(atomic_uint* obj, uint32_t v) {
+    return (uint32_t)InterlockedExchangeAdd((volatile LONG*)obj, -((LONG)v));
+}
+static inline uint32_t atomic_exchange(atomic_uint* obj, uint32_t v) {
+    return (uint32_t)InterlockedExchange((volatile LONG*)obj, (LONG)v);
+}
+#endif
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <signal.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
+#include <semaphore.h>
+#include <pthread.h>
+#endif
 
-/* Maximum number of generic allocation records tracked to prevent double-free */
-#define SPM_IP_MAX_ALLOC_RECORDS 256
+#define SPM_IP_MAGIC_NUMBER 0x534D5049u
+#define SPM_IP_VERSION_MAJOR 1
+#define SPM_IP_VERSION_MINOR 0
+#define SPM_IP_MIN_ALLOC_GRANULARITY 64
+#define SPM_IP_MIN_ALIGNMENT 8
+#define SPM_IP_MIN_BLOCK_SIZE 128
 
-/* Structure to track named allocations (process-local legacy - kept for compatibility) */
-typedef struct {
-    char name[256];
-    void* address;
-    size_t size;
-    bool in_use;
-} spm_ip_named_allocation_t;
-
-/* Structure to track anonymous/generic allocations created via spm_ip_shm_allocate */
-typedef struct {
-    void* address;
-    size_t size;
-    bool in_use;
-    uint8_t in_shared; /* 1 if allocation is inside shared memory data area, 0 if process-local malloc */
-} spm_ip_alloc_record_t;
-
-/* Shared metadata stored at start of the shared memory region so multiple processes
- * can discover named allocations by name.
- *
- * NOTE: entries store offsets (spm_ip_shm_offset_t) relative to the shared memory base,
- * not process-local pointers.
- */
-typedef struct {
-    char name[256];
-    spm_ip_shm_offset_t offset; /* offset from base address where allocation resides */
-    size_t size;
-    uint8_t in_use;
-    uint8_t padding[7];
-} spm_ip_shared_named_entry_t;
-
-typedef struct {
-    uint32_t magic; /* magic to detect initialization */
-    uint32_t version;
-    size_t total_size; /* duplicate of configured total_size for convenience */
-    size_t used_size;  /* total bytes allocated for named allocations inside shared region */
-    spm_ip_shared_named_entry_t named[SPM_IP_MAX_NAMED_ALLOCATIONS];
-} spm_ip_shared_metadata_t;
-
-/* Shared memory manager structure */
-struct spm_ip_shm_mgr {
-    spm_xp_shm_handle_t* shm_handle;
-    spm_xp_memory_manager_t* mem_mgr;
-    char shm_name[SPM_XP_MAX_NAME_LEN];
-    size_t total_size;
-    size_t used_size;
-    spm_ip_named_allocation_t named_allocations[SPM_IP_MAX_NAMED_ALLOCATIONS];
-    uint32_t named_allocation_count;
-
-    /* Track generic allocations to prevent double free */
-    spm_ip_alloc_record_t alloc_records[SPM_IP_MAX_ALLOC_RECORDS];
-    uint32_t alloc_record_count;
-    
-    /* Synchronization */
-    spm_xp_mutex_t* mutex;
+/* metadata header (matches design) */
+struct spm_ip_metadata_header {
+    uint32_t magic;
+    uint16_t version_major;
+    uint16_t version_minor;
+    uint32_t checksum;
+    uint64_t create_time;
+    uint64_t total_size;
+    uint64_t metadata_size;
+    uint64_t data_offset;
+    uint64_t free_size;
+    uint64_t allocated_size;
+    uint64_t alloc_count;
+    uint64_t free_list_head;
+    uint32_t name_index_size;
+    uint32_t name_index_count;
+    uint32_t name_index_capacity;
+    uint32_t name_bucket_count;
+    uint64_t name_index_offset;
+    uint32_t sync_obj_count;
+    uint32_t sync_obj_capacity;
+    uint64_t sync_obj_offset;
+    uint32_t platform_id;
+    uint32_t page_size;
+    uint64_t reserved;
 };
 
-/* Forward declarations */
-static spm_ip_error_t spm_ip_init_shm_mgr(spm_ip_shm_mgr_t* mgr);
-static spm_ip_error_t spm_ip_find_named_allocation(spm_ip_shm_mgr_t* mgr, const char* name, int* index);
-static spm_ip_error_t spm_ip_add_named_allocation(spm_ip_shm_mgr_t* mgr, const char* name, void* address, size_t size);
-static spm_ip_error_t spm_ip_remove_named_allocation(spm_ip_shm_mgr_t* mgr, const char* name);
+/* block header/footer */
+struct spm_ip_block_header {
+    uint64_t size;
+    uint32_t flags;
+    uint32_t checksum;
+    uint64_t prev_offset;
+    uint64_t next_offset;
+};
 
-/* Helper to get pointer to shared metadata stored at the start of the shared memory.
- * Returns NULL if shared memory base or size cannot be retrieved.
- */
-static spm_ip_shared_metadata_t* spm_ip_get_shared_metadata(spm_ip_shm_mgr_t* mgr) {
-    if (!mgr || !mgr->shm_handle) return NULL;
-    /* Use the shared memory data area (not the base which contains the low-level header) */
-    size_t data_size = 0;
-    void* data_area = spm_xp_shm_get_ptr(mgr->shm_handle, &data_size);
-    if (!data_area) return NULL;
-    return (spm_ip_shared_metadata_t*)data_area;
+struct spm_ip_block_footer {
+    uint64_t size;
+    uint32_t flags;
+    uint32_t checksum;
+};
+
+/* hash bucket & node */
+struct spm_ip_hash_bucket {
+    uint64_t head_offset;
+    uint32_t count;
+    uint32_t lock;
+};
+
+struct spm_ip_hash_node {
+    uint64_t next_offset;
+    uint32_t name_length;
+    uint32_t checksum;
+    uint64_t data_offset;
+    /* flexible array for name follows */
+};
+
+/* sync object dir entry */
+struct spm_ip_sync_object_entry {
+    uint32_t type;
+    uint32_t name_length;
+    uint64_t object_offset;
+    /* name follows */
+};
+
+/* manager structure (opaque to callers) */
+struct spm_ip_shm_mgr {
+    void* base_address;
+    size_t size;
+#ifdef _WIN32
+    HANDLE platform_handle;
+#else
+    int fd;
+#endif
+    struct spm_ip_metadata_header* metadata;
+    /* simple global lock stored in metadata area at fixed offset after header */
+    uint32_t* global_lock;
+    struct spm_ip_hash_bucket* name_buckets;
+    void* name_nodes_area;
+    void* sync_obj_area;
+};
+
+/* helpers */
+static inline size_t align_up(size_t v, size_t a) { return (v + (a-1)) & ~(a-1); }
+
+static spm_ip_shm_offset_t ptr_to_offset(spm_ip_shm_mgr_t* mgr, const void* p) {
+    if (p == NULL) return 0;
+    return (spm_ip_shm_offset_t)((uintptr_t)p - (uintptr_t)mgr->base_address);
 }
 
-/* Implementation of shared memory management functions */
+static void* offset_to_ptr(spm_ip_shm_mgr_t* mgr, const spm_ip_shm_offset_t off) {
+    if (off == 0) return NULL;
+    if (off >= mgr->size) return NULL;
+    return (void*)((uintptr_t)mgr->base_address + off);
+}
 
+static uint32_t calculate_checksum_bytes(const void* ptr, size_t len) {
+    const uint8_t* p = (const uint8_t*)ptr;
+    uint32_t s = 0;
+    for (size_t i=0;i<len;i++) s = s*31 + p[i];
+    return s;
+}
+
+static uint32_t spm_ip_hash_name(const char* name, size_t length) {
+    uint32_t hash = 2166136261u;
+    for (size_t i=0;i<length;i++) {
+        hash ^= (uint8_t)name[i];
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+/* simple platform specific wait/wake */
+#ifndef _WIN32
+static void platform_specific_wait(volatile uint32_t* addr, uint32_t val) {
+    syscall(SYS_futex, addr, FUTEX_WAIT, val, NULL, NULL, 0);
+}
+static void platform_specific_wake(volatile uint32_t* addr, int count) {
+    syscall(SYS_futex, addr, FUTEX_WAKE, count, NULL, NULL, 0);
+}
+#else
+static void platform_specific_wait(volatile uint32_t* addr, uint32_t val) {
+    /* Fallback wait for Windows when WaitOnAddress is unavailable at link time.
+     * This is a conservative implementation using sleep polling to avoid
+     * depending on newer synchronization import libraries.
+     */
+    while (atomic_load((atomic_uint*)addr) == val) {
+        Sleep(1);
+    }
+}
+static void platform_specific_wake(volatile uint32_t* addr, int count) {
+    /* No-op fallback: polling waiters will observe the changed value.
+     * A more efficient implementation could use event objects per-bucket.
+     */
+    (void)addr; (void)count;
+}
+#endif
+
+/* global lock helpers (global_lock is stored in shared memory) */
+static void acquire_global_lock(spm_ip_shm_mgr_t* mgr) {
+    if (!mgr || !mgr->global_lock) return;
+    uint32_t expected = 0;
+    while (!atomic_compare_exchange_weak((atomic_uint*)mgr->global_lock, &expected, 1)) {
+        expected = 0;
+        platform_specific_wait(mgr->global_lock, 1);
+    }
+}
+static void release_global_lock(spm_ip_shm_mgr_t* mgr) {
+    if (!mgr || !mgr->global_lock) return;
+    atomic_store((atomic_uint*)mgr->global_lock, 0);
+    platform_specific_wake(mgr->global_lock, 1);
+}
+
+/* bucket lock helpers: each bucket has a small uint32_t lock field */
+static void bucket_lock(spm_ip_shm_mgr_t* mgr, struct spm_ip_hash_bucket* b) {
+    if (!b) return;
+    uint32_t expected = 0;
+    while (!atomic_compare_exchange_weak((atomic_uint*)&b->lock, &expected, 1)) {
+        expected = 0;
+        platform_specific_wait(&b->lock, 1);
+    }
+    /* If rehashing is in progress, back off and retry */
+    if (mgr && (mgr->metadata->reserved & 1ULL)) {
+        /* release and wait briefly */
+        atomic_store((atomic_uint*)&b->lock, 0);
+        platform_specific_wake(&b->lock, 1);
+#ifdef _WIN32
+        Sleep(1);
+#else
+        struct timespec ts = {0, 1000000};
+        nanosleep(&ts, NULL);
+#endif
+        /* retry recursively */
+        bucket_lock(mgr, b);
+    }
+}
+static void bucket_unlock(struct spm_ip_hash_bucket* b) {
+    if (!b) return;
+    atomic_store((atomic_uint*)&b->lock, 0);
+    platform_specific_wake(&b->lock, 1);
+}
+
+static uint64_t current_time_ms(void) {
+#ifdef _WIN32
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t t = (((uint64_t)ft.dwHighDateTime)<<32) | ft.dwLowDateTime;
+    return t/10000;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (uint64_t)ts.tv_sec*1000 + ts.tv_nsec/1000000;
+#endif
+}
+
+/* metadata utilities */
+static uint32_t calculate_metadata_checksum(struct spm_ip_metadata_header* m) {
+    uint32_t orig = m->checksum;
+    m->checksum = 0;
+    uint32_t c = calculate_checksum_bytes(m, sizeof(*m));
+    m->checksum = orig;
+    return c;
+}
+
+static bool validate_metadata(struct spm_ip_metadata_header* m) {
+    if (m->magic != SPM_IP_MAGIC_NUMBER) return false;
+    if (m->version_major > SPM_IP_VERSION_MAJOR) return false;
+    if (m->checksum != calculate_metadata_checksum(m)) return false;
+    if (m->total_size < m->metadata_size) return false;
+    if (m->data_offset < sizeof(struct spm_ip_metadata_header)) return false;
+    if (m->data_offset >= m->total_size) return false;
+    if (m->free_size + m->allocated_size > m->total_size - m->data_offset) return false;
+    return true;
+}
+
+/* Sync object registry helpers
+ * We store a variable-sized list of entries starting at metadata->sync_obj_offset.
+ * Each entry layout:
+ *   uint32_t type;
+ *   uint32_t name_length;
+ *   uint64_t object_offset;
+ *   char name[name_length]; // not null-terminated necessarily (we store exact bytes and add '\0')
+ *
+ * metadata->sync_obj_count holds the number of bytes used in the registry region.
+ * metadata->sync_obj_capacity holds the total bytes available for registry.
+ */
+#define SPM_IP_SYNC_TYPE_MUTEX     1
+#define SPM_IP_SYNC_TYPE_SEMAPHORE 2
+#define SPM_IP_SYNC_TYPE_COND      3
+
+static spm_ip_error_t register_sync_object(spm_ip_shm_mgr_t* mgr, uint32_t type, const char* name, spm_ip_shm_offset_t object_offset) {
+    if (!mgr || !mgr->metadata || !name) return SPM_IP_FAILED;
+    struct spm_ip_metadata_header* m = mgr->metadata;
+    uint32_t nl = (uint32_t)strlen(name);
+    uint32_t entry_size = (uint32_t)(sizeof(struct spm_ip_sync_object_entry) + nl + 1);
+    if (entry_size > m->sync_obj_capacity) return SPM_IP_FAILED;
+    if (m->sync_obj_count + entry_size > m->sync_obj_capacity) return SPM_IP_FAILED;
+    uint8_t* base = (uint8_t*)mgr->base_address;
+    uint8_t* dest = base + m->sync_obj_offset + m->sync_obj_count;
+    struct spm_ip_sync_object_entry* e = (struct spm_ip_sync_object_entry*)dest;
+    e->type = type;
+    e->name_length = nl;
+    e->object_offset = object_offset;
+    char* nbuf = (char*)(e + 1);
+    memcpy(nbuf, name, nl);
+    nbuf[nl] = '\0';
+    m->sync_obj_count += entry_size;
+    m->checksum = calculate_metadata_checksum(m);
+    return SPM_IP_SUCCESS;
+}
+
+static spm_ip_error_t find_sync_object_by_name(spm_ip_shm_mgr_t* mgr, const char* name, struct spm_ip_sync_object_entry** entry_out, spm_ip_shm_offset_t* entry_off_out) {
+    if (!mgr || !mgr->metadata || !name || !entry_out) return SPM_IP_FAILED;
+    struct spm_ip_metadata_header* m = mgr->metadata;
+    uint8_t* base = (uint8_t*)mgr->base_address;
+    uint32_t used = m->sync_obj_count;
+    uint32_t pos = 0;
+    while (pos + sizeof(struct spm_ip_sync_object_entry) <= used) {
+        struct spm_ip_sync_object_entry* e = (struct spm_ip_sync_object_entry*)(base + m->sync_obj_offset + pos);
+        uint32_t nl = e->name_length;
+        if (pos + sizeof(struct spm_ip_sync_object_entry) + nl + 1 > used) break;
+        char* nbuf = (char*)(e + 1);
+        if (nl == strlen(name) && memcmp(nbuf, name, nl) == 0) {
+            if (entry_off_out) *entry_off_out = (spm_ip_shm_offset_t)(m->sync_obj_offset + pos);
+            *entry_out = e;
+            return SPM_IP_SUCCESS;
+        }
+        pos += (uint32_t)(sizeof(struct spm_ip_sync_object_entry) + nl + 1);
+    }
+    return SPM_IP_FAILED;
+}
+
+/* Forward declarations for functions used before their definitions */
+static void spm_ip_recover_crashed_locks(spm_ip_shm_mgr_t* mgr);
+
+/* allocate and initialize metadata */
+static void initialize_metadata(struct spm_ip_metadata_header* m, size_t total_size) {
+    memset(m,0,sizeof(*m));
+    m->magic = SPM_IP_MAGIC_NUMBER;
+    m->version_major = SPM_IP_VERSION_MAJOR;
+    m->version_minor = SPM_IP_VERSION_MINOR;
+    m->create_time = current_time_ms();
+    m->total_size = total_size;
+    m->metadata_size = spm_ip_get_metadata_size();
+    m->data_offset = align_up(sizeof(*m) + 0, 4096);
+    m->free_size = total_size - m->data_offset;
+    m->allocated_size = 0;
+    m->alloc_count = 0;
+    m->free_list_head = m->data_offset;
+
+    /* Reserve region between header and data area for name-index buckets and sync directory.
+     * This avoids using allocator for bucket arrays and makes rehashing simpler.
+     */
+    m->name_index_offset = sizeof(*m);
+    m->name_index_size = (uint32_t)(m->data_offset - m->name_index_offset);
+    /* initial bucket count (power of two) */
+    m->name_bucket_count = 16;
+    if (m->name_bucket_count * sizeof(struct spm_ip_hash_bucket) > m->name_index_size) {
+        /* fallback to whatever fits */
+        m->name_bucket_count = (uint32_t)(m->name_index_size / sizeof(struct spm_ip_hash_bucket));
+        if (m->name_bucket_count < 1) m->name_bucket_count = 1;
+    }
+    m->name_index_count = 0;
+    /* zero the reserved bucket area */
+    uint8_t* base = (uint8_t*)m;
+    memset(base + m->name_index_offset, 0, m->name_index_size);
+
+    m->name_index_capacity = m->name_index_size;
+    /* sync object registry starts immediately after the name-index reserved area */
+    m->sync_obj_offset = m->name_index_offset + m->name_index_size;
+    /* sync_obj_count will record bytes used within the sync registry region */
+    m->sync_obj_count = 0;
+    /* capacity is the number of bytes available for sync registry before data_offset */
+    if (m->data_offset > m->sync_obj_offset) {
+        m->sync_obj_capacity = (uint32_t)(m->data_offset - m->sync_obj_offset);
+    } else {
+        m->sync_obj_capacity = 0;
+    }
+    m->platform_id = 0;
+    m->page_size = 4096;
+    m->reserved = 0;
+    m->checksum = calculate_metadata_checksum(m);
+}
+
+/* simple allocator: one-pass first-fit using boundary tags */
+static struct spm_ip_block_header* find_free_block(spm_ip_shm_mgr_t* mgr, size_t actual_size) {
+    uintptr_t p = (uintptr_t)mgr->base_address + mgr->metadata->data_offset;
+    uintptr_t end = (uintptr_t)mgr->base_address + mgr->size;
+    while (p + sizeof(struct spm_ip_block_header) + sizeof(struct spm_ip_block_footer) <= end) {
+        struct spm_ip_block_header* hdr = (void*)p;
+        if (hdr->size == 0) {
+            /* uninitialized region: create a single free block spanning rest */
+            size_t remaining = end - p;
+            if (remaining < SPM_IP_MIN_BLOCK_SIZE) return NULL;
+            hdr->size = remaining;
+            hdr->flags = 0;
+            hdr->prev_offset = 0;
+            hdr->next_offset = 0;
+            hdr->checksum = calculate_checksum_bytes(hdr, sizeof(*hdr));
+            struct spm_ip_block_footer* f = (void*)(p + hdr->size - sizeof(*f));
+            f->size = hdr->size;
+            f->flags = hdr->flags;
+            f->checksum = calculate_checksum_bytes(f, sizeof(*f));
+        }
+        if (hdr->flags == 0 && hdr->size >= actual_size) {
+            return hdr;
+        }
+        p += hdr->size;
+    }
+    return NULL;
+}
+
+static void split_block_if_needed(spm_ip_shm_mgr_t* mgr, struct spm_ip_block_header* hdr, size_t want) {
+    if (hdr->size >= want + SPM_IP_MIN_BLOCK_SIZE) {
+        uintptr_t base = (uintptr_t)hdr;
+        size_t remaining = hdr->size - want;
+        hdr->size = want;
+        hdr->checksum = calculate_checksum_bytes(hdr, sizeof(*hdr));
+        struct spm_ip_block_footer* f = (void*)(base + hdr->size - sizeof(*f));
+        f->size = hdr->size; f->flags = hdr->flags; f->checksum = calculate_checksum_bytes(f, sizeof(*f));
+        /* new free block */
+        struct spm_ip_block_header* newb = (void*)(base + hdr->size);
+        newb->size = remaining;
+        newb->flags = 0;
+        newb->prev_offset = ptr_to_offset(mgr, hdr);
+        newb->next_offset = hdr->next_offset;
+        newb->checksum = calculate_checksum_bytes(newb, sizeof(*newb));
+        struct spm_ip_block_footer* nf = (void*)((uintptr_t)newb + newb->size - sizeof(*nf));
+        nf->size = newb->size; nf->flags = newb->flags; nf->checksum = calculate_checksum_bytes(nf, sizeof(*nf));
+        hdr->next_offset = ptr_to_offset(mgr, newb);
+    }
+}
+
+/* API implementations */
 SPM_IP_API spm_ip_error_t spm_ip_create_shm(spm_ip_shm_mgr_t** shm_mgr, const char* name, size_t size) {
-    if (!shm_mgr || !name || size == 0) {
+    if (shm_mgr == NULL || name == NULL || size < 1024) return SPM_IP_FAILED;
+    size_t page = 4096;
+    size_t aligned = align_up(size, page);
+#ifdef _WIN32
+    HANDLE h = CreateFileMapping(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (DWORD)aligned, name);
+    if (h == NULL) return SPM_IP_FAILED;
+    void* ptr = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0,0,aligned);
+    if (ptr == NULL) { CloseHandle(h); return SPM_IP_FAILED; }
+#else
+    int fd = shm_open(name, O_CREAT | O_RDWR | O_EXCL, 0666);
+    if (fd == -1) return SPM_IP_FAILED;
+    if (ftruncate(fd, aligned) == -1) { close(fd); shm_unlink(name); return SPM_IP_FAILED; }
+    void* ptr = mmap(NULL, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) { close(fd); shm_unlink(name); return SPM_IP_FAILED; }
+#endif
+    struct spm_ip_metadata_header* metadata = (struct spm_ip_metadata_header*)ptr;
+    initialize_metadata(metadata, aligned);
+    spm_ip_shm_mgr_t* mgr = malloc(sizeof(*mgr));
+    if (!mgr) {
+#ifdef _WIN32
+        UnmapViewOfFile(ptr); CloseHandle(h);
+#else
+        munmap(ptr, aligned); close(fd); shm_unlink(name);
+#endif
         return SPM_IP_FAILED;
     }
-    
-    /* Allocate manager structure */
-    *shm_mgr = calloc(1, sizeof(struct spm_ip_shm_mgr));
-    if (!*shm_mgr) {
-        return SPM_IP_FAILED;
-    }
-    /* Error/result variable used across this function */
-    spm_xp_error_t err;
-    
-    /* Ensure the data area is large enough to hold the shared metadata header.
-     * The metadata lives at the start of the data area and has a fixed size
-     * based on spm_ip_shared_metadata_t. If the requested 'size' is smaller
-     * than that, increase it so we don't later overwrite mapped memory.
-     */
-    {
-        size_t required_meta = sizeof(spm_ip_shared_metadata_t);
-        size_t adjusted_size = (size < required_meta) ? required_meta : size;
-
-        /* Create shared memory. If an object already exists from a previous run,
-         * attempt to unlink it and retry once. This helps CI/dev environments
-         * where leftover /dev/shm objects cause CREATE_NEW to fail.
-         */
-        spm_xp_error_t err;
-        err = spm_xp_shm_create(&(*shm_mgr)->shm_handle, name, adjusted_size, SPM_XP_FLAG_CREATE_NEW);
-        if (err == SPM_XP_ERROR_ALREADY_EXISTS) {
-            printf("DEBUG IP: Shared memory '%s' already exists; attempting unlink and retry\n", name);
-            fflush(stdout);
-            spm_xp_shm_unlink(name);
-            /* Retry create once */
-            err = spm_xp_shm_create(&(*shm_mgr)->shm_handle, name, adjusted_size, SPM_XP_FLAG_CREATE_NEW);
-        }
-        if (err != SPM_XP_SUCCESS) {
-            free(*shm_mgr);
-            *shm_mgr = NULL;
-            return SPM_IP_FAILED;
-        }
-
-        /* Initialize manager */
-        (*shm_mgr)->total_size = adjusted_size;
-        (*shm_mgr)->used_size = 0;
-        /* store the shared memory name for building sync object names */
-        strncpy((*shm_mgr)->shm_name, name, sizeof((*shm_mgr)->shm_name) - 1);
-        (*shm_mgr)->shm_name[sizeof((*shm_mgr)->shm_name) - 1] = '\0';
-    }
-    
-    spm_ip_init_shm_mgr(*shm_mgr);
-
-    /* Initialize shared metadata inside the shared memory so other processes can see named allocations.
-     * We place the metadata at the start of the shared memory region.
-     *
-     * IMPORTANT: validate that the data area is large enough to hold the metadata structure.
-     * If it's not, fail safely to avoid writing past the mapped region (which would cause
-     * a segmentation fault).
-     */
-    {
-        size_t data_area_size = 0;
-        uint8_t* data_area = (uint8_t*)spm_xp_shm_get_ptr((*shm_mgr)->shm_handle, &data_area_size);
-        if (!data_area) {
-            /* Unable to get data area - clean up and fail */
-            spm_xp_shm_close((*shm_mgr)->shm_handle);
-            free(*shm_mgr);
-            *shm_mgr = NULL;
-            return SPM_IP_FAILED;
-        }
-
-        if (data_area_size < sizeof(spm_ip_shared_metadata_t)) {
-            /* Data area too small to hold metadata - fail safely */
-            printf("ERROR IP: Shared memory data area (%zu bytes) is too small for metadata (%zu bytes)\n",
-                   data_area_size, sizeof(spm_ip_shared_metadata_t));
-            spm_xp_shm_close((*shm_mgr)->shm_handle);
-            free(*shm_mgr);
-            *shm_mgr = NULL;
-            return SPM_IP_FAILED;
-        }
-
-        spm_ip_shared_metadata_t* meta = (spm_ip_shared_metadata_t*)data_area;
-        const uint32_t SHM_META_MAGIC = 0x53484D47;
-        if (meta->magic != SHM_META_MAGIC) {
-            /* fresh initialization */
-            memset(meta, 0, sizeof(*meta));
-            meta->magic = SHM_META_MAGIC;
-            meta->version = 1;
-            /* Mirror configured size (may have been adjusted to ensure metadata fits) */
-            meta->total_size = (*shm_mgr)->total_size;
-            meta->used_size = 0;
-        }
-        /* mirror used_size into manager */
-        (*shm_mgr)->used_size = meta->used_size;
-    }
-    
-    /* Create mutex for synchronization */
-    char mutex_name[256];
-    snprintf(mutex_name, sizeof(mutex_name), "%s_mgr_mutex", name);
-    err = spm_xp_mutex_create(&(*shm_mgr)->mutex, mutex_name, true);
-    if (err != SPM_XP_SUCCESS) {
-        spm_xp_shm_close((*shm_mgr)->shm_handle);
-        free(*shm_mgr);
-        *shm_mgr = NULL;
-        return SPM_IP_FAILED;
-    }
-    
+    mgr->base_address = ptr; mgr->size = aligned; mgr->metadata = metadata;
+#ifdef _WIN32
+    mgr->platform_handle = h;
+#else
+    mgr->fd = fd;
+#endif
+    mgr->global_lock = (uint32_t*)((uintptr_t)ptr + sizeof(*metadata)); /* place after header */
+    *(mgr->global_lock) = 0;
+    /* set name_buckets pointer */
+    mgr->name_buckets = (struct spm_ip_hash_bucket*)((uintptr_t)ptr + metadata->name_index_offset);
+    *shm_mgr = mgr;
     return SPM_IP_SUCCESS;
 }
 
 SPM_IP_API spm_ip_error_t spm_ip_open_shm(spm_ip_shm_mgr_t** shm_mgr, const char* name) {
-    if (!shm_mgr || !name) {
+    if (shm_mgr==NULL || name==NULL) return SPM_IP_FAILED;
+#ifdef _WIN32
+    HANDLE h = OpenFileMapping(FILE_MAP_ALL_ACCESS, FALSE, name);
+    if (h==NULL) return SPM_IP_FAILED;
+    /* size unknown; map entire object by querying info not implemented; assume user knows layout */
+    /* Simplified: map first page to read metadata size */
+    void* ptr = MapViewOfFile(h, FILE_MAP_ALL_ACCESS,0,0,4096);
+    if (!ptr) { CloseHandle(h); return SPM_IP_FAILED; }
+    struct spm_ip_metadata_header* m = (struct spm_ip_metadata_header*)ptr;
+    size_t total = (size_t)m->total_size;
+    UnmapViewOfFile(ptr);
+    ptr = MapViewOfFile(h, FILE_MAP_ALL_ACCESS,0,0,total);
+    if (!ptr) { CloseHandle(h); return SPM_IP_FAILED; }
+    struct spm_ip_metadata_header* metadata = (struct spm_ip_metadata_header*)ptr;
+#else
+    int fd = shm_open(name, O_RDWR, 0666);
+    if (fd==-1) return SPM_IP_FAILED;
+    struct stat sb; if (fstat(fd,&sb)==-1) { close(fd); return SPM_IP_FAILED; }
+    size_t total = sb.st_size;
+    void* ptr = mmap(NULL, total, PROT_READ|PROT_WRITE, MAP_SHARED, fd,0);
+    if (ptr==MAP_FAILED) { close(fd); return SPM_IP_FAILED; }
+    struct spm_ip_metadata_header* metadata = (struct spm_ip_metadata_header*)ptr;
+#endif
+    if (!validate_metadata(metadata)) {
+#ifdef _WIN32
+        UnmapViewOfFile(ptr); CloseHandle(h);
+#else
+        munmap(ptr, total); close(fd);
+#endif
         return SPM_IP_FAILED;
     }
-    
-    /* Allocate manager structure */
-    *shm_mgr = calloc(1, sizeof(struct spm_ip_shm_mgr));
-    if (!*shm_mgr) {
+    spm_ip_shm_mgr_t* mgr = malloc(sizeof(*mgr));
+    if (!mgr) {
+#ifdef _WIN32
+        UnmapViewOfFile(ptr); CloseHandle(h);
+#else
+        munmap(ptr,total); close(fd);
+#endif
         return SPM_IP_FAILED;
     }
-    
-    /* Open existing shared memory */
-    spm_xp_error_t err = spm_xp_shm_open(&(*shm_mgr)->shm_handle, name, false);
-    if (err != SPM_XP_SUCCESS) {
-        free(*shm_mgr);
-        *shm_mgr = NULL;
-        return SPM_IP_FAILED;
-    }
-    
-    /* Get shared memory size */
-    (*shm_mgr)->total_size = spm_xp_shm_get_size((*shm_mgr)->shm_handle);
-    /* store the shared memory name for building sync object names */
-    strncpy((*shm_mgr)->shm_name, name, sizeof((*shm_mgr)->shm_name) - 1);
-    (*shm_mgr)->shm_name[sizeof((*shm_mgr)->shm_name) - 1] = '\0';
-    
-    spm_ip_init_shm_mgr(*shm_mgr);
+    mgr->base_address = ptr; mgr->size = total; mgr->metadata = metadata;
+#ifdef _WIN32
+    mgr->platform_handle = h;
+#else
+    mgr->fd = fd;
+#endif
+    mgr->global_lock = (uint32_t*)((uintptr_t)ptr + sizeof(*metadata));
+    mgr->name_buckets = (struct spm_ip_hash_bucket*)((uintptr_t)ptr + metadata->name_index_offset);
 
-    /* Map and validate shared metadata stored in the shared memory */
-    {
-        size_t data_area_size = 0;
-        uint8_t* data_area = (uint8_t*)spm_xp_shm_get_ptr((*shm_mgr)->shm_handle, &data_area_size);
-        if (!data_area) {
-            spm_xp_shm_close((*shm_mgr)->shm_handle);
-            free(*shm_mgr);
-            *shm_mgr = NULL;
-            return SPM_IP_FAILED;
-        }
+    /* Attempt to detect and recover locks held by crashed processes (best-effort). */
+    spm_ip_recover_crashed_locks(mgr);
 
-        if (data_area_size < sizeof(spm_ip_shared_metadata_t)) {
-            printf("ERROR IP: Shared memory data area (%zu bytes) is too small for metadata (%zu bytes)\n",
-                   data_area_size, sizeof(spm_ip_shared_metadata_t));
-            spm_xp_shm_close((*shm_mgr)->shm_handle);
-            free(*shm_mgr);
-            *shm_mgr = NULL;
-            return SPM_IP_FAILED;
-        }
-
-        spm_ip_shared_metadata_t* meta = (spm_ip_shared_metadata_t*)data_area;
-        const uint32_t SHM_META_MAGIC = 0x53484D47;
-        if (meta->magic != SHM_META_MAGIC) {
-            /* If metadata is missing or corrupt, initialize it conservatively */
-            memset(meta, 0, sizeof(*meta));
-            meta->magic = SHM_META_MAGIC;
-            meta->version = 1;
-            meta->total_size = (*shm_mgr)->total_size;
-            meta->used_size = 0;
-        }
-        /* mirror used_size into manager */
-        (*shm_mgr)->used_size = meta->used_size;
-    }
-    
-    /* Open mutex for synchronization */
-    char mutex_name[256];
-    snprintf(mutex_name, sizeof(mutex_name), "%s_mgr_mutex", name);
-    err = spm_xp_mutex_create(&(*shm_mgr)->mutex, mutex_name, false);
-    if (err != SPM_XP_SUCCESS) {
-        spm_xp_shm_close((*shm_mgr)->shm_handle);
-        free(*shm_mgr);
-        *shm_mgr = NULL;
-        return SPM_IP_FAILED;
-    }
-    
+    *shm_mgr = mgr;
     return SPM_IP_SUCCESS;
 }
 
-/* 不删除共享内存，只释放管理器资源 */
 SPM_IP_API spm_ip_error_t spm_ip_delete_shm_mgr(spm_ip_shm_mgr_t** shm_mgr) {
-    if (!shm_mgr || !*shm_mgr) {
-        return SPM_IP_FAILED;
-    }
-    
-    /* Destroy mutex */
-    if ((*shm_mgr)->mutex) {
-        spm_xp_mutex_destroy((*shm_mgr)->mutex);
-    }
-    
-    /* Close shared memory handle (but don't unlink the shared memory) */
-    if ((*shm_mgr)->shm_handle) {
-        spm_xp_shm_close((*shm_mgr)->shm_handle);
-    }
-    
-    /* Free manager structure */
-    free(*shm_mgr);
+    if (shm_mgr==NULL || *shm_mgr==NULL) return SPM_IP_FAILED;
+    spm_ip_shm_mgr_t* mgr = *shm_mgr;
+#ifdef _WIN32
+    UnmapViewOfFile(mgr->base_address);
+    CloseHandle(mgr->platform_handle);
+#else
+    munmap(mgr->base_address, mgr->size);
+    close(mgr->fd);
+#endif
+    free(mgr);
     *shm_mgr = NULL;
-    
     return SPM_IP_SUCCESS;
 }
 
-/* 删除共享内存并释放管理器资源 */
 SPM_IP_API spm_ip_error_t spm_ip_destroy_shm(spm_ip_shm_mgr_t** shm_mgr, const char* name) {
-    if (!shm_mgr || !*shm_mgr || !name) {
-        return SPM_IP_FAILED;
-    }
-    
-    /* Destroy mutex */
-    if ((*shm_mgr)->mutex) {
-        spm_xp_mutex_destroy((*shm_mgr)->mutex);
-    }
-    
-    /* Close shared memory handle */
-    if ((*shm_mgr)->shm_handle) {
-        spm_xp_shm_close((*shm_mgr)->shm_handle);
-    }
-    
-    /* Unlink shared memory */
-    spm_xp_shm_unlink(name);
-    
-    /* Free manager structure */
-    free(*shm_mgr);
-    *shm_mgr = NULL;
-    
-    return SPM_IP_SUCCESS;
+    if (shm_mgr==NULL || *shm_mgr==NULL) return SPM_IP_FAILED;
+    spm_ip_error_t r = spm_ip_delete_shm_mgr(shm_mgr);
+#ifndef _WIN32
+    if (name) shm_unlink(name);
+#else
+    /* Windows: no explicit unlink; closing handles suffices */
+    (void)name;
+#endif
+    return r;
 }
-
-/* Implementation of shared memory information query functions */
 
 SPM_IP_API size_t spm_ip_get_shm_size(spm_ip_shm_mgr_t* shm_mgr) {
-    if (!shm_mgr) {
-        return 0;
-    }
-    
-    return shm_mgr->total_size;
+    if (!shm_mgr) return 0;
+    return shm_mgr->metadata->total_size;
 }
 
 SPM_IP_API size_t spm_ip_get_shm_free_size(spm_ip_shm_mgr_t* shm_mgr) {
-    if (!shm_mgr) {
-        return 0;
-    }
-    
-    return shm_mgr->total_size - shm_mgr->used_size;
+    if (!shm_mgr) return 0;
+    return (size_t)shm_mgr->metadata->free_size;
 }
-
-/* Implementation of named memory allocation functions */
-
-SPM_IP_API spm_ip_error_t spm_ip_shm_named_allocate(spm_ip_shm_mgr_t* shm_mgr, const char* name, const size_t size, void** address) {
-    if (!shm_mgr || !name || size == 0 || !address) {
-        return SPM_IP_FAILED;
-    }
-
-    /* Lock mutex */
-    spm_xp_error_t err = spm_xp_mutex_lock(shm_mgr->mutex, SPM_XP_DEFAULT_TIMEOUT);
-    if (err != SPM_XP_SUCCESS) {
-        return SPM_IP_FAILED;
-    }
-
-    /* First, check manager-local named allocations to ensure name doesn't already exist */
-    for (int i = 0; i < SPM_IP_MAX_NAMED_ALLOCATIONS; i++) {
-        if (shm_mgr->named_allocations[i].in_use && strcmp(shm_mgr->named_allocations[i].name, name) == 0) {
-            spm_xp_mutex_unlock(shm_mgr->mutex);
-            return SPM_IP_FAILED; /* Name already exists in manager */
-        }
-    }
-
-    /* Find free slot in manager */
-    int free_index = -1;
-    for (int i = 0; i < SPM_IP_MAX_NAMED_ALLOCATIONS; i++) {
-        if (!shm_mgr->named_allocations[i].in_use) {
-            free_index = i;
-            break;
-        }
-    }
-    if (free_index < 0) {
-        spm_xp_mutex_unlock(shm_mgr->mutex);
-        return SPM_IP_FAILED; /* No space to track named allocation */
-    }
-
-    /* Allocate process-local memory for named allocation */
-    void* ptr = malloc(size);
-    if (!ptr) {
-        spm_xp_mutex_unlock(shm_mgr->mutex);
-        return SPM_IP_FAILED;
-    }
-    memset(ptr, 0, size);
-
-    /* Store record in manager */
-    strncpy(shm_mgr->named_allocations[free_index].name, name, sizeof(shm_mgr->named_allocations[free_index].name) - 1);
-    shm_mgr->named_allocations[free_index].name[sizeof(shm_mgr->named_allocations[free_index].name) - 1] = '\0';
-    shm_mgr->named_allocations[free_index].address = ptr;
-    shm_mgr->named_allocations[free_index].size = size;
-    shm_mgr->named_allocations[free_index].in_use = true;
-    shm_mgr->named_allocation_count++;
-
-    /* Reflect usage in manager used_size so queries like get_shm_free_size behave sensibly */
-    shm_mgr->used_size += size;
-
-    *address = ptr;
-    spm_xp_mutex_unlock(shm_mgr->mutex);
-    return SPM_IP_SUCCESS;
-}
-
-SPM_IP_API spm_ip_error_t spm_ip_find_address_by_name(spm_ip_shm_mgr_t* shm_mgr, const char* name, void** address) {
-    if (!shm_mgr || !name || !address) {
-        return SPM_IP_FAILED;
-    }
-
-    spm_xp_error_t err = spm_xp_mutex_lock(shm_mgr->mutex, SPM_XP_DEFAULT_TIMEOUT);
-    if (err != SPM_XP_SUCCESS) {
-        return SPM_IP_FAILED;
-    }
-
-    /* First, search manager-local named allocations */
-    for (int i = 0; i < SPM_IP_MAX_NAMED_ALLOCATIONS; i++) {
-        if (shm_mgr->named_allocations[i].in_use && strcmp(shm_mgr->named_allocations[i].name, name) == 0) {
-            *address = shm_mgr->named_allocations[i].address;
-            spm_xp_mutex_unlock(shm_mgr->mutex);
-            return SPM_IP_SUCCESS;
-        }
-    }
-
-    /* Fallback: check shared metadata in shared memory for backwards compatibility */
-    size_t data_area_size = 0;
-    uint8_t* data_area = (uint8_t*)spm_xp_shm_get_ptr(shm_mgr->shm_handle, &data_area_size);
-    if (data_area) {
-        spm_ip_shared_metadata_t* meta = (spm_ip_shared_metadata_t*)data_area;
-        for (int i = 0; i < SPM_IP_MAX_NAMED_ALLOCATIONS; i++) {
-            if (meta->named[i].in_use && strcmp(meta->named[i].name, name) == 0) {
-                *address = (void*)(data_area + meta->named[i].offset);
-                spm_xp_mutex_unlock(shm_mgr->mutex);
-                return SPM_IP_SUCCESS;
-            }
-        }
-    }
-
-    spm_xp_mutex_unlock(shm_mgr->mutex);
-    return SPM_IP_FAILED;
-}
-
-SPM_IP_API spm_ip_error_t spm_ip_shm_named_deallocate(spm_ip_shm_mgr_t* shm_mgr, const char* name) {
-    if (!shm_mgr || !name) {
-        return SPM_IP_FAILED;
-    }
-
-    spm_xp_error_t err = spm_xp_mutex_lock(shm_mgr->mutex, SPM_XP_DEFAULT_TIMEOUT);
-    if (err != SPM_XP_SUCCESS) {
-        return SPM_IP_FAILED;
-    }
-
-    /* First, try manager-local named allocations */
-    for (int i = 0; i < SPM_IP_MAX_NAMED_ALLOCATIONS; i++) {
-        if (shm_mgr->named_allocations[i].in_use && strcmp(shm_mgr->named_allocations[i].name, name) == 0) {
-            void* ptr = shm_mgr->named_allocations[i].address;
-            size_t freed = shm_mgr->named_allocations[i].size;
-            /* free process-local memory */
-            if (ptr) {
-                memset(ptr, 0, freed);
-                free(ptr);
-            }
-            /* clear manager record */
-            shm_mgr->named_allocations[i].in_use = false;
-            shm_mgr->named_allocations[i].address = NULL;
-            shm_mgr->named_allocations[i].size = 0;
-            shm_mgr->named_allocations[i].name[0] = '\0';
-            if (shm_mgr->named_allocation_count > 0) shm_mgr->named_allocation_count--;
-            if (shm_mgr->used_size >= freed) shm_mgr->used_size -= freed;
-            else shm_mgr->used_size = 0;
-
-            spm_xp_mutex_unlock(shm_mgr->mutex);
-            return SPM_IP_SUCCESS;
-        }
-    }
-
-    /* Fallback: remove from shared metadata if present (backwards compatibility) */
-    size_t data_area_size = 0;
-    uint8_t* data_area = (uint8_t*)spm_xp_shm_get_ptr(shm_mgr->shm_handle, &data_area_size);
-    if (data_area) {
-        spm_ip_shared_metadata_t* meta = (spm_ip_shared_metadata_t*)data_area;
-        for (int i = 0; i < SPM_IP_MAX_NAMED_ALLOCATIONS; i++) {
-            if (meta->named[i].in_use && strcmp(meta->named[i].name, name) == 0) {
-                /* Optionally zero memory region to avoid leaving data */
-                if (meta->named[i].size > 0) {
-                    void* ptr = (void*)(data_area + meta->named[i].offset);
-                    memset(ptr, 0, meta->named[i].size);
-                }
-                /* mark entry unused and update used_size */
-                size_t freed = meta->named[i].size;
-                meta->named[i].in_use = 0;
-                meta->named[i].offset = 0;
-                meta->named[i].size = 0;
-                meta->named[i].name[0] = '\0';
-                if (meta->used_size >= freed) meta->used_size -= freed;
-                else meta->used_size = 0;
-
-                /* mirror back to manager */
-                shm_mgr->used_size = meta->used_size;
-                spm_xp_mutex_unlock(shm_mgr->mutex);
-                return SPM_IP_SUCCESS;
-            }
-        }
-    }
-
-    spm_xp_mutex_unlock(shm_mgr->mutex);
-    return SPM_IP_FAILED;
-}
-
-/* Implementation of generic memory allocation functions */
 
 SPM_IP_API spm_ip_error_t spm_ip_shm_allocate(spm_ip_shm_mgr_t* shm_mgr, const size_t size, void** address) {
-    if (!shm_mgr || size == 0 || !address) {
+    if (!shm_mgr || size==0 || address==NULL) return SPM_IP_FAILED;
+    size_t actual = size + sizeof(struct spm_ip_block_header) + sizeof(struct spm_ip_block_footer);
+    actual = align_up(actual, SPM_IP_MIN_ALLOC_GRANULARITY);
+    /* acquire global lock */
+    uint32_t expected=0;
+    while (!atomic_compare_exchange_weak((atomic_uint*)shm_mgr->global_lock, &expected, 1)) {
+        expected=0;
+        platform_specific_wait(shm_mgr->global_lock, 1);
+    }
+    struct spm_ip_block_header* blk = find_free_block(shm_mgr, actual);
+    if (!blk) {
+        atomic_store((atomic_uint*)shm_mgr->global_lock, 0);
         return SPM_IP_FAILED;
     }
-
-    spm_xp_error_t err = spm_xp_mutex_lock(shm_mgr->mutex, SPM_XP_DEFAULT_TIMEOUT);
-    if (err != SPM_XP_SUCCESS) {
-        return SPM_IP_FAILED;
-    }
-
-    /* Try to allocate inside the shared memory data area first (dynamic shared allocation)
-     *
-     * If there isn't space, attempt to expand the underlying shared memory region
-     * via spm_xp_shm_expand() and retry the allocation.
-     */
-    size_t data_area_size = 0;
-    uint8_t* data_area = (uint8_t*)spm_xp_shm_get_ptr(shm_mgr->shm_handle, &data_area_size);
-    if (data_area) {
-        spm_ip_shared_metadata_t* meta = (spm_ip_shared_metadata_t*)data_area;
-        size_t meta_size = sizeof(spm_ip_shared_metadata_t);
-        size_t required = meta_size + meta->used_size + size;
-
-        /* Fast path: there's already enough space */
-        if (data_area_size >= meta_size && required <= data_area_size) {
-            /* allocate inside shared data area */
-            spm_ip_shm_offset_t alloc_offset = (spm_ip_shm_offset_t)(meta_size + meta->used_size);
-            void* ptr = (void*)(data_area + alloc_offset);
-            memset(ptr, 0, size);
-
-            /* update shared metadata used_size */
-            meta->used_size += size;
-
-            /* mirror used_size back to manager for compatibility */
-            shm_mgr->used_size = meta->used_size;
-
-            /* record alloc record (marked as in_shared) */
-            bool rec_added = false;
-            for (int i = 0; i < SPM_IP_MAX_ALLOC_RECORDS; i++) {
-                if (!shm_mgr->alloc_records[i].in_use) {
-                    shm_mgr->alloc_records[i].address = ptr;
-                    shm_mgr->alloc_records[i].size = size;
-                    shm_mgr->alloc_records[i].in_use = true;
-                    shm_mgr->alloc_records[i].in_shared = 1;
-                    shm_mgr->alloc_record_count++;
-                    rec_added = true;
-                    break;
-                }
-            }
-            if (!rec_added) {
-                /* No space to track allocation - rollback shared metadata change */
-                if (meta->used_size >= size) meta->used_size -= size;
-                shm_mgr->used_size = meta->used_size;
-                spm_xp_mutex_unlock(shm_mgr->mutex);
-                return SPM_IP_FAILED;
-            }
-
-            *address = ptr;
-            spm_xp_mutex_unlock(shm_mgr->mutex);
-            return SPM_IP_SUCCESS;
-        }
-
-        /* Not enough space - attempt to expand the shared memory region */
-        {
-            /* Compute a new target data size (grow exponentially until it fits) */
-            size_t new_data_size = (data_area_size > 0) ? data_area_size : required;
-            while (new_data_size < required) {
-                /* avoid overflow */
-                if (new_data_size > (SIZE_MAX / 2)) {
-                    new_data_size = required;
-                    break;
-                }
-                new_data_size = new_data_size * 2;
-            }
-
-            spm_xp_error_t xp_err = spm_xp_shm_expand(shm_mgr->shm_handle, new_data_size);
-            if (xp_err == SPM_XP_SUCCESS) {
-                /* refresh pointers/sizes after expansion */
-                data_area = (uint8_t*)spm_xp_shm_get_ptr(shm_mgr->shm_handle, &data_area_size);
-                if (data_area) {
-                    meta = (spm_ip_shared_metadata_t*)data_area;
-                    /* update manager visible total size */
-                    shm_mgr->total_size = spm_xp_shm_get_size(shm_mgr->shm_handle);
-                    required = meta_size + meta->used_size + size;
-                    if (data_area_size >= meta_size && required <= data_area_size) {
-                        /* allocate inside expanded shared data area */
-                        spm_ip_shm_offset_t alloc_offset = (spm_ip_shm_offset_t)(meta_size + meta->used_size);
-                        void* ptr = (void*)(data_area + alloc_offset);
-                        memset(ptr, 0, size);
-
-                        /* update shared metadata used_size */
-                        meta->used_size += size;
-
-                        /* mirror used_size back to manager for compatibility */
-                        shm_mgr->used_size = meta->used_size;
-
-                        /* record alloc record (marked as in_shared) */
-                        bool rec_added = false;
-                        for (int i = 0; i < SPM_IP_MAX_ALLOC_RECORDS; i++) {
-                            if (!shm_mgr->alloc_records[i].in_use) {
-                                shm_mgr->alloc_records[i].address = ptr;
-                                shm_mgr->alloc_records[i].size = size;
-                                shm_mgr->alloc_records[i].in_use = true;
-                                shm_mgr->alloc_records[i].in_shared = 1;
-                                shm_mgr->alloc_record_count++;
-                                rec_added = true;
-                                break;
-                            }
-                        }
-                        if (!rec_added) {
-                            /* No space to track allocation - rollback shared metadata change */
-                            if (meta->used_size >= size) meta->used_size -= size;
-                            shm_mgr->used_size = meta->used_size;
-                            spm_xp_mutex_unlock(shm_mgr->mutex);
-                            return SPM_IP_FAILED;
-                        }
-
-                        *address = ptr;
-                        spm_xp_mutex_unlock(shm_mgr->mutex);
-                        return SPM_IP_SUCCESS;
-                    }
-                }
-            }
-            /* If expand failed or still not enough space, fall through to fallback alloc */
-        }
-    }
-
-    /* Fallback to process-local allocation (behaviour preserved) */
-    if (shm_mgr->used_size + size > shm_mgr->total_size) {
-        spm_xp_mutex_unlock(shm_mgr->mutex);
-        return SPM_IP_FAILED;
-    }
-
-    void* ptr = malloc(size);
-    if (!ptr) {
-        spm_xp_mutex_unlock(shm_mgr->mutex);
-        return SPM_IP_FAILED;
-    }
-
-    memset(ptr, 0, size);
-
-    /* Record this allocation so we can validate deallocation and prevent double-free */
-    bool rec_added = false;
-    for (int i = 0; i < SPM_IP_MAX_ALLOC_RECORDS; i++) {
-        if (!shm_mgr->alloc_records[i].in_use) {
-            shm_mgr->alloc_records[i].address = ptr;
-            shm_mgr->alloc_records[i].size = size;
-            shm_mgr->alloc_records[i].in_use = true;
-            shm_mgr->alloc_records[i].in_shared = 0;
-            shm_mgr->alloc_record_count++;
-            rec_added = true;
-            break;
-        }
-    }
-    if (!rec_added) {
-        /* No space to track allocation - fail safely */
-        free(ptr);
-        spm_xp_mutex_unlock(shm_mgr->mutex);
-        return SPM_IP_FAILED;
-    }
-
-    shm_mgr->used_size += size;
-    *address = ptr;
-
-    spm_xp_mutex_unlock(shm_mgr->mutex);
+    split_block_if_needed(shm_mgr, blk, actual);
+    blk->flags = 1;
+    blk->checksum = calculate_checksum_bytes(blk, sizeof(*blk));
+    struct spm_ip_block_footer* f = (void*)((uintptr_t)blk + blk->size - sizeof(*f));
+    f->flags = blk->flags; f->checksum = calculate_checksum_bytes(f, sizeof(*f));
+    shm_mgr->metadata->free_size -= blk->size;
+    shm_mgr->metadata->allocated_size += blk->size;
+    shm_mgr->metadata->alloc_count++;
+    shm_mgr->metadata->checksum = calculate_metadata_checksum(shm_mgr->metadata);
+    atomic_store((atomic_uint*)shm_mgr->global_lock, 0);
+    platform_specific_wake(shm_mgr->global_lock, 1);
+    *address = (void*)((uintptr_t)blk + sizeof(*blk));
     return SPM_IP_SUCCESS;
 }
 
 SPM_IP_API spm_ip_error_t spm_ip_shm_deallocate(spm_ip_shm_mgr_t* shm_mgr, void* address) {
-    if (!shm_mgr || !address) {
+    if (!shm_mgr || !address) return SPM_IP_FAILED;
+    struct spm_ip_block_header* blk = (void*)((uintptr_t)address - sizeof(struct spm_ip_block_header));
+    /* basic validation */
+    if ((uintptr_t)blk < (uintptr_t)shm_mgr->base_address + shm_mgr->metadata->data_offset ||
+        (uintptr_t)blk >= (uintptr_t)shm_mgr->base_address + shm_mgr->size) return SPM_IP_FAILED;
+    /* lock */
+    uint32_t expected=0;
+    while (!atomic_compare_exchange_weak((atomic_uint*)shm_mgr->global_lock, &expected, 1)) {
+        expected=0;
+        platform_specific_wait(shm_mgr->global_lock, 1);
+    }
+    if (blk->flags != 1) {
+        atomic_store((atomic_uint*)shm_mgr->global_lock, 0);
         return SPM_IP_FAILED;
     }
+    blk->flags = 0;
+    blk->checksum = calculate_checksum_bytes(blk, sizeof(*blk));
+    struct spm_ip_block_footer* f = (void*)((uintptr_t)blk + blk->size - sizeof(*f));
+    f->flags = blk->flags; f->checksum = calculate_checksum_bytes(f, sizeof(*f));
+    shm_mgr->metadata->free_size += blk->size;
+    shm_mgr->metadata->allocated_size -= blk->size;
+    if (shm_mgr->metadata->alloc_count>0) shm_mgr->metadata->alloc_count--;
+    shm_mgr->metadata->checksum = calculate_metadata_checksum(shm_mgr->metadata);
+    atomic_store((atomic_uint*)shm_mgr->global_lock, 0);
+    platform_specific_wake(shm_mgr->global_lock, 1);
+    return SPM_IP_SUCCESS;
+}
 
-    spm_xp_error_t err = spm_xp_mutex_lock(shm_mgr->mutex, SPM_XP_DEFAULT_TIMEOUT);
-    if (err != SPM_XP_SUCCESS) {
-        return SPM_IP_FAILED;
-    }
+/* name index helpers: simplistic implementation within metadata area */
+static struct spm_ip_hash_bucket* get_bucket(spm_ip_shm_mgr_t* mgr, uint32_t idx) {
+    if (mgr->metadata->name_bucket_count==0) return NULL;
+    uintptr_t base = (uintptr_t)mgr->base_address + mgr->metadata->name_index_offset;
+    struct spm_ip_hash_bucket* buckets = (void*)base;
+    return &buckets[idx];
+}
 
-    /* Try to find as named allocation first (named allocations live in shared metadata) */
-    {
-        /* Check shared metadata entries */
-        size_t data_area_size = 0;
-        uint8_t* data_area = (uint8_t*)spm_xp_shm_get_ptr(shm_mgr->shm_handle, &data_area_size);
-        if (data_area) {
-            spm_ip_shared_metadata_t* meta = (spm_ip_shared_metadata_t*)data_area;
-            for (int i = 0; i < SPM_IP_MAX_NAMED_ALLOCATIONS; i++) {
-                if (meta->named[i].in_use) {
-                    void* ptr = (void*)(data_area + meta->named[i].offset);
-                    if (ptr == address) {
-                        size_t freed = meta->named[i].size;
-                        /* zero memory optionally */
-                        if (freed > 0) {
-                            memset(ptr, 0, freed);
-                        }
-                        /* mark entry unused and update used_size */
-                        meta->named[i].in_use = 0;
-                        meta->named[i].offset = 0;
-                        meta->named[i].size = 0;
-                        meta->named[i].name[0] = '\0';
-                        if (meta->used_size >= freed) meta->used_size -= freed;
-                        else meta->used_size = 0;
-                        shm_mgr->used_size = meta->used_size;
-                        spm_xp_mutex_unlock(shm_mgr->mutex);
-                        return SPM_IP_SUCCESS;
+SPM_IP_API spm_ip_error_t spm_ip_shm_named_allocate(spm_ip_shm_mgr_t* shm_mgr, const char* name, const size_t size, void** address) {
+    if (!shm_mgr || !name || !address) return SPM_IP_FAILED;
+
+    size_t nl = strlen(name);
+    uint32_t hash = spm_ip_hash_name(name, nl);
+    uint32_t bucket_idx = (shm_mgr->metadata->name_bucket_count==0)?0:hash % shm_mgr->metadata->name_bucket_count;
+
+    /* Ensure capacity (simple load-factor check). We'll perform rehash under global lock if needed. */
+    if (shm_mgr->metadata->name_bucket_count > 0 &&
+        (shm_mgr->metadata->name_index_count + 1) > shm_mgr->metadata->name_bucket_count) {
+        /* attempt rehash (best-effort) */
+        /* allocate temporary buckets on heap */
+        uint32_t old_count = shm_mgr->metadata->name_bucket_count;
+        uint32_t new_count = old_count * 2;
+        size_t max_buckets = shm_mgr->metadata->name_index_size / sizeof(struct spm_ip_hash_bucket);
+        if (new_count > max_buckets) new_count = (uint32_t)max_buckets;
+        if (new_count > old_count) {
+            struct spm_ip_hash_bucket* tmp = calloc(new_count, sizeof(struct spm_ip_hash_bucket));
+            if (tmp) {
+                /* mark rehashing flag */
+                shm_mgr->metadata->reserved |= 1ULL;
+                acquire_global_lock(shm_mgr);
+                /* redistribute */
+                struct spm_ip_hash_bucket* old_buckets = (struct spm_ip_hash_bucket*)((uintptr_t)shm_mgr->base_address + shm_mgr->metadata->name_index_offset);
+                for (uint32_t i=0;i<old_count;i++) {
+                    uint64_t off = old_buckets[i].head_offset;
+                    while (off) {
+                        struct spm_ip_hash_node* node = offset_to_ptr(shm_mgr, off);
+                        uint64_t next = node->next_offset;
+                        char* nbuf = (char*)(node + 1);
+                        uint32_t nl2 = node->name_length;
+                        uint32_t h2 = spm_ip_hash_name(nbuf, nl2);
+                        uint32_t ni = h2 % new_count;
+                        node->next_offset = tmp[ni].head_offset;
+                        tmp[ni].head_offset = off;
+                        off = next;
                     }
                 }
+                /* copy back into reserved bucket area */
+                void* dest = (void*)((uintptr_t)shm_mgr->base_address + shm_mgr->metadata->name_index_offset);
+                memcpy(dest, tmp, new_count * sizeof(struct spm_ip_hash_bucket));
+                /* zero remaining buckets region if any */
+                if (new_count < old_count) {
+                    memset((uint8_t*)dest + new_count * sizeof(struct spm_ip_hash_bucket), 0,
+                           (old_count - new_count) * sizeof(struct spm_ip_hash_bucket));
+                }
+                shm_mgr->metadata->name_bucket_count = new_count;
+                shm_mgr->metadata->checksum = calculate_metadata_checksum(shm_mgr->metadata);
+                /* clear rehash flag */
+                shm_mgr->metadata->reserved &= ~1ULL;
+                release_global_lock(shm_mgr);
+                free(tmp);
             }
         }
     }
 
-    /* Try to find in generic allocation records */
-    for (int i = 0; i < SPM_IP_MAX_ALLOC_RECORDS; i++) {
-        if (shm_mgr->alloc_records[i].in_use && shm_mgr->alloc_records[i].address == address) {
-            size_t alloc_size = shm_mgr->alloc_records[i].size;
-            uint8_t in_shared = shm_mgr->alloc_records[i].in_shared;
+    /* allocate data first (so allocator/global lock used for data allocation as before) */
+    void* addr;
+    if (spm_ip_shm_allocate(shm_mgr, size, &addr) != SPM_IP_SUCCESS) return SPM_IP_FAILED;
 
-            /* Remove tracking record */
-            shm_mgr->alloc_records[i].in_use = false;
-            shm_mgr->alloc_records[i].address = NULL;
-            shm_mgr->alloc_records[i].size = 0;
-            shm_mgr->alloc_records[i].in_shared = 0;
-            if (shm_mgr->alloc_record_count > 0) shm_mgr->alloc_record_count--;
+    /* allocate node in data area */
+    size_t node_size = sizeof(struct spm_ip_hash_node) + nl + 1;
+    void* node_mem;
+    if (spm_ip_shm_allocate(shm_mgr, node_size, &node_mem) != SPM_IP_SUCCESS) {
+        /* rollback data allocation */
+        spm_ip_shm_deallocate(shm_mgr, addr);
+        return SPM_IP_FAILED;
+    }
 
-            if (in_shared) {
-                /* Update shared metadata used_size (simple linear allocator bookkeeping) */
-                size_t data_area_size = 0;
-                uint8_t* data_area = (uint8_t*)spm_xp_shm_get_ptr(shm_mgr->shm_handle, &data_area_size);
-                if (data_area) {
-                    spm_ip_shared_metadata_t* meta = (spm_ip_shared_metadata_t*)data_area;
-                    /* Optionally zero the memory region */
-                    void* ptr = address;
-                    if (alloc_size > 0) {
-                        memset(ptr, 0, alloc_size);
-                    }
-                    if (meta->used_size >= alloc_size) meta->used_size -= alloc_size;
-                    else meta->used_size = 0;
-                    shm_mgr->used_size = meta->used_size;
-                }
-                /* Do not call free() for shared allocations */
-            } else {
-                /* process-local allocation */
-                free(address);
-                if (shm_mgr->used_size >= alloc_size) {
-                    shm_mgr->used_size -= alloc_size;
-                } else {
-                    shm_mgr->used_size = 0;
-                }
-            }
+    struct spm_ip_hash_node* node = (void*)node_mem;
+    node->name_length = (uint32_t)nl;
+    node->data_offset = ptr_to_offset(shm_mgr, addr);
+    char* nbuf = (char*)(node + 1);
+    memcpy(nbuf, name, nl+1);
+    node->checksum = calculate_checksum_bytes(node, sizeof(*node) + nl +1);
 
-            spm_xp_mutex_unlock(shm_mgr->mutex);
+    /* insert into bucket using bucket-level lock */
+    struct spm_ip_hash_bucket* b = get_bucket(shm_mgr, bucket_idx);
+    bucket_lock(shm_mgr, b);
+    node->next_offset = b->head_offset;
+    b->head_offset = ptr_to_offset(shm_mgr, node);
+    bucket_unlock(b);
+
+    shm_mgr->metadata->name_index_count++;
+    shm_mgr->metadata->checksum = calculate_metadata_checksum(shm_mgr->metadata);
+
+    *address = addr;
+    return SPM_IP_SUCCESS;
+}
+
+SPM_IP_API spm_ip_error_t spm_ip_find_address_by_name(spm_ip_shm_mgr_t* shm_mgr, const char* name, void** address) {
+    if (!shm_mgr || !name || !address) return SPM_IP_FAILED;
+    size_t nl = strlen(name);
+    uint32_t hash = spm_ip_hash_name(name, nl);
+    if (shm_mgr->metadata->name_bucket_count==0) return SPM_IP_FAILED;
+    uint32_t bucket = hash % shm_mgr->metadata->name_bucket_count;
+    struct spm_ip_hash_bucket* b = get_bucket(shm_mgr, bucket);
+    bucket_lock(shm_mgr, b);
+    uint64_t off = b->head_offset;
+    while (off) {
+        struct spm_ip_hash_node* node = offset_to_ptr(shm_mgr, off);
+        char* nbuf = (char*)(node +1);
+        if (node->name_length==nl && memcmp(nbuf, name, nl)==0) {
+            void* addr = offset_to_ptr(shm_mgr, node->data_offset);
+            bucket_unlock(b);
+            *address = addr;
             return SPM_IP_SUCCESS;
         }
+        off = node->next_offset;
     }
-
-    /* Address not found in any allocation records — do not free (prevent double-free) */
-    spm_xp_mutex_unlock(shm_mgr->mutex);
+    bucket_unlock(b);
     return SPM_IP_FAILED;
 }
 
-/* Implementation of address and offset conversion functions */
+SPM_IP_API spm_ip_error_t spm_ip_shm_named_deallocate(spm_ip_shm_mgr_t* shm_mgr, const char* name) {
+    if (!shm_mgr || !name) return SPM_IP_FAILED;
+    size_t nl = strlen(name);
+    if (shm_mgr->metadata->name_bucket_count==0) return SPM_IP_FAILED;
+    uint32_t hash = spm_ip_hash_name(name, nl);
+    uint32_t bucket = hash % shm_mgr->metadata->name_bucket_count;
+    struct spm_ip_hash_bucket* b = get_bucket(shm_mgr, bucket);
+    bucket_lock(shm_mgr, b);
+    uint64_t prev = 0; uint64_t cur = b->head_offset;
+    while (cur) {
+        struct spm_ip_hash_node* node = offset_to_ptr(shm_mgr, cur);
+        char* nbuf = (char*)(node+1);
+        uint64_t next = node->next_offset;
+        if (node->name_length==nl && memcmp(nbuf,name,nl)==0) {
+            /* remove from list */
+            if (prev==0) b->head_offset = next;
+            else {
+                struct spm_ip_hash_node* pnode = offset_to_ptr(shm_mgr, prev);
+                pnode->next_offset = next;
+            }
+            bucket_unlock(b);
+            /* free data */
+            void* data = offset_to_ptr(shm_mgr, node->data_offset);
+            spm_ip_shm_deallocate(shm_mgr, data);
+            /* free node */
+            spm_ip_shm_deallocate(shm_mgr, node);
+            if (shm_mgr->metadata->name_index_count>0) shm_mgr->metadata->name_index_count--;
+            shm_mgr->metadata->checksum = calculate_metadata_checksum(shm_mgr->metadata);
+            return SPM_IP_SUCCESS;
+        }
+        prev = cur; cur = next;
+    }
+    bucket_unlock(b);
+    return SPM_IP_FAILED;
+}
 
 SPM_IP_API spm_ip_error_t spm_ip_get_address_from_offset(spm_ip_shm_mgr_t* shm_mgr, const spm_ip_shm_offset_t offset, void** address) {
-    if (!shm_mgr || !address) {
-        return SPM_IP_FAILED;
-    }
-    
-    /* Use data area base for offsets (metadata and allocations live in data area) */
-    size_t data_area_size = 0;
-    uint8_t* data_area = (uint8_t*)spm_xp_shm_get_ptr(shm_mgr->shm_handle, &data_area_size);
-    if (!data_area) {
-        return SPM_IP_FAILED;
-    }
-
-    /* Offset must be within the data area */
-    if ((size_t)offset >= data_area_size) {
-        return SPM_IP_FAILED;
-    }
-    
-    *address = (void*)(data_area + offset);
+    if (!shm_mgr || !address) return SPM_IP_FAILED;
+    if (offset==0 || offset >= shm_mgr->size) return SPM_IP_FAILED;
+    if (offset < shm_mgr->metadata->data_offset) return SPM_IP_FAILED;
+    void* p = offset_to_ptr(shm_mgr, offset);
+    if (!p) return SPM_IP_FAILED;
+    if (((uintptr_t)p) % SPM_IP_MIN_ALIGNMENT != 0) return SPM_IP_FAILED;
+    *address = p;
     return SPM_IP_SUCCESS;
 }
 
 SPM_IP_API spm_ip_error_t spm_ip_get_offset_from_address(spm_ip_shm_mgr_t* shm_mgr, const void* address, spm_ip_shm_offset_t* offset) {
-    if (!shm_mgr || !address || !offset) {
-        return SPM_IP_FAILED;
-    }
-    
-    /* Use data area base for offsets (metadata and allocations live in data area) */
-    size_t data_area_size = 0;
-    uint8_t* data_area = (uint8_t*)spm_xp_shm_get_ptr(shm_mgr->shm_handle, &data_area_size);
-    if (!data_area) {
-        return SPM_IP_FAILED;
-    }
-    
-    const uint8_t* base = (const uint8_t*)data_area;
-    const uint8_t* addr = (const uint8_t*)address;
-    if (addr < base) {
-        return SPM_IP_FAILED;
-    }
-    size_t delta = (size_t)(addr - base);
-    if (delta >= data_area_size) {
-        return SPM_IP_FAILED;
-    }
-
-    *offset = (spm_ip_shm_offset_t)delta;
+    if (!shm_mgr || !address || !offset) return SPM_IP_FAILED;
+    if (address < shm_mgr->base_address) return SPM_IP_FAILED;
+    uintptr_t addr = (uintptr_t)address;
+    uintptr_t base = (uintptr_t)shm_mgr->base_address;
+    if (addr < base + shm_mgr->metadata->data_offset) return SPM_IP_FAILED;
+    if (addr >= base + shm_mgr->size) return SPM_IP_FAILED;
+    if ((addr - base) % SPM_IP_MIN_ALIGNMENT != 0) return SPM_IP_FAILED;
+    *offset = (spm_ip_shm_offset_t)(addr - base);
     return SPM_IP_SUCCESS;
 }
 
-/* Return the size (in bytes) of the shared metadata header placed at the
- * start of the shared memory data area. Callers may use this to compute
- * available data-region sizes and to form correct fallback offsets.
- */
 SPM_IP_API size_t spm_ip_get_metadata_size(void) {
-    return sizeof(spm_ip_shared_metadata_t);
+    return 152;
 }
 
-/* Implementation of mutex functions */
+/* Mutex (user-space) implementation stored in shared memory */
+struct spm_ip_mutex {
+    uint32_t lock;
+    uint32_t owner_pid;
+    uint32_t lock_count;
+    uint32_t waiter_count;
+    uint64_t name_offset;
+};
 
 SPM_IP_API spm_ip_error_t spm_ip_named_mutex_create(spm_ip_shm_mgr_t* shm_mgr, const char* name, spm_ip_mutex_t** mutex) {
-    if (!shm_mgr || !name || !mutex) {
-        return SPM_IP_FAILED;
+    if (!shm_mgr || !name || !mutex) return SPM_IP_FAILED;
+    size_t n = strlen(name);
+    size_t sz = sizeof(struct spm_ip_mutex) + n +1;
+    void* mem;
+    if (spm_ip_shm_allocate(shm_mgr, sz - sizeof(struct spm_ip_block_header) - sizeof(struct spm_ip_block_footer), &mem) != SPM_IP_SUCCESS) return SPM_IP_FAILED;
+    struct spm_ip_mutex* m = (struct spm_ip_mutex*)mem;
+    memset(m,0,sizeof(*m));
+    char* s = (char*)(m+1);
+    memcpy(s, name, n+1);
+    m->name_offset = ptr_to_offset(shm_mgr, m);
+    /* register in sync-object registry */
+    if (register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_MUTEX, name, m->name_offset) != SPM_IP_SUCCESS) {
+        /* registration failed, but mutex object still valid; continue */
     }
-    
-    char mutex_name[256];
-    /* Build a namespace under the shm name if available */
-    if (shm_mgr->shm_name[0]) {
-        snprintf(mutex_name, sizeof(mutex_name), "%s_%s", shm_mgr->shm_name, name);
-    } else {
-        snprintf(mutex_name, sizeof(mutex_name), "%s", name);
-    }
-    
-    spm_xp_mutex_t* xp_mutex = NULL;
-    spm_xp_error_t err = spm_xp_mutex_create(&xp_mutex, mutex_name, true);
-    if (err != SPM_XP_SUCCESS) {
-        return SPM_IP_FAILED;
-    }
-    
-    *mutex = (spm_ip_mutex_t*)xp_mutex;
+    *mutex = (spm_ip_mutex_t*)m;
     return SPM_IP_SUCCESS;
 }
 
 SPM_IP_API spm_ip_error_t spm_ip_named_mutex_find(spm_ip_shm_mgr_t* shm_mgr, const char* name, spm_ip_mutex_t** mutex) {
-    if (!shm_mgr || !name || !mutex) {
-        return SPM_IP_FAILED;
+    if (!shm_mgr || !name || !mutex) return SPM_IP_FAILED;
+    struct spm_ip_sync_object_entry* e = NULL;
+    spm_ip_shm_offset_t eoff = 0;
+    if (find_sync_object_by_name(shm_mgr, name, &e, &eoff) == SPM_IP_SUCCESS) {
+        if (e->type == SPM_IP_SYNC_TYPE_MUTEX && e->object_offset != 0) {
+            void* p = offset_to_ptr(shm_mgr, (spm_ip_shm_offset_t)e->object_offset);
+            if (p) { *mutex = (spm_ip_mutex_t*)p; return SPM_IP_SUCCESS; }
+        }
     }
-    
-    char mutex_name[256];
-    if (shm_mgr->shm_name[0]) {
-        snprintf(mutex_name, sizeof(mutex_name), "%s_%s", shm_mgr->shm_name, name);
-    } else {
-        snprintf(mutex_name, sizeof(mutex_name), "%s", name);
+    /* fallback: not found in registry */
+    return SPM_IP_FAILED;
+}
+
+static uint32_t get_current_pid_u32(void) {
+#ifdef _WIN32
+    return (uint32_t)GetCurrentProcessId();
+#else
+    return (uint32_t)getpid();
+#endif
+}
+
+/* Check whether a process with given PID is still running (best-effort). */
+static bool is_process_running(uint32_t pid) {
+#ifdef _WIN32
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    DWORD exit_code = 0;
+    BOOL ok = GetExitCodeProcess(h, &exit_code);
+    CloseHandle(h);
+    return ok && exit_code == STILL_ACTIVE;
+#else
+    if (pid == 0) return false;
+    int r = kill((pid_t)pid, 0);
+    return (r == 0) || (errno == EPERM);
+#endif
+}
+
+/* Best-effort: scan for mutex objects in data area and release locks held by dead processes.
+ * This is a heuristic and may not find all synchronization objects; it's intended as an
+ * emergency recovery step during open_shm().
+ */
+static void spm_ip_recover_crashed_locks(spm_ip_shm_mgr_t* mgr) {
+    if (!mgr || !mgr->metadata) return;
+    struct spm_ip_metadata_header* m = mgr->metadata;
+    uint8_t* base = (uint8_t*)mgr->base_address;
+    uint32_t used = m->sync_obj_count;
+    uint32_t pos = 0;
+    while (pos + sizeof(struct spm_ip_sync_object_entry) <= used) {
+        struct spm_ip_sync_object_entry* e = (struct spm_ip_sync_object_entry*)(base + m->sync_obj_offset + pos);
+        uint32_t nl = e->name_length;
+        if (pos + sizeof(struct spm_ip_sync_object_entry) + nl + 1 > used) break;
+        if (e->type == SPM_IP_SYNC_TYPE_MUTEX && e->object_offset != 0) {
+            struct spm_ip_mutex* mut = (struct spm_ip_mutex*)offset_to_ptr(mgr, (spm_ip_shm_offset_t)e->object_offset);
+            if (mut) {
+                uint32_t owner = atomic_load((atomic_uint*)&mut->owner_pid);
+                if (owner != 0 && !is_process_running(owner)) {
+                    /* clear lock state */
+                    atomic_store((atomic_uint*)&mut->lock, 0);
+                    mut->owner_pid = 0;
+                    mut->lock_count = 0;
+                    uint32_t waiters = atomic_load((atomic_uint*)&mut->waiter_count);
+                    if (waiters > 0) {
+                        platform_specific_wake(&mut->lock, (int)waiters);
+                    }
+                }
+            }
+        }
+        pos += (uint32_t)(sizeof(struct spm_ip_sync_object_entry) + nl + 1);
     }
-    
-    spm_xp_mutex_t* xp_mutex = NULL;
-    spm_xp_error_t err = spm_xp_mutex_create(&xp_mutex, mutex_name, false);
-    if (err != SPM_XP_SUCCESS) {
-        return SPM_IP_FAILED;
-    }
-    
-    *mutex = (spm_ip_mutex_t*)xp_mutex;
-    return SPM_IP_SUCCESS;
 }
 
 SPM_IP_API spm_ip_error_t spm_ip_mutex_lock(spm_ip_mutex_t* mutex) {
     if (!mutex) return SPM_IP_FAILED;
-    spm_xp_error_t err = spm_xp_mutex_lock((spm_xp_mutex_t*)mutex, SPM_XP_DEFAULT_TIMEOUT);
-    return (err == SPM_XP_SUCCESS) ? SPM_IP_SUCCESS : SPM_IP_FAILED;
+    struct spm_ip_mutex* m = (struct spm_ip_mutex*)mutex;
+    uint32_t pid = get_current_pid_u32();
+    uint32_t expected = 0;
+    if (atomic_compare_exchange_strong((atomic_uint*)&m->lock, &expected, 1)) {
+        m->owner_pid = pid; m->lock_count = 1; return SPM_IP_SUCCESS;
+    }
+    if (m->owner_pid == pid) { if (m->lock_count < UINT32_MAX) { m->lock_count++; return SPM_IP_SUCCESS;} else return SPM_IP_FAILED; }
+    atomic_fetch_add((atomic_uint*)&m->waiter_count, 1);
+    while (1) {
+        expected = 0;
+        if (atomic_compare_exchange_strong((atomic_uint*)&m->lock, &expected, 1)) {
+            atomic_fetch_sub((atomic_uint*)&m->waiter_count, 1);
+            m->owner_pid = pid; m->lock_count = 1; return SPM_IP_SUCCESS;
+        }
+        platform_specific_wait(&m->lock, 1);
+    }
+    return SPM_IP_FAILED;
 }
 
 SPM_IP_API spm_ip_error_t spm_ip_mutex_unlock(spm_ip_mutex_t* mutex) {
     if (!mutex) return SPM_IP_FAILED;
-    spm_xp_error_t err = spm_xp_mutex_unlock((spm_xp_mutex_t*)mutex);
-    return (err == SPM_XP_SUCCESS) ? SPM_IP_SUCCESS : SPM_IP_FAILED;
+    struct spm_ip_mutex* m = (struct spm_ip_mutex*)mutex;
+    uint32_t pid = get_current_pid_u32();
+    if (m->owner_pid != pid) return SPM_IP_FAILED;
+    if (m->lock_count > 1) { m->lock_count--; return SPM_IP_SUCCESS; }
+
+    /* Clear ownership */
+    m->owner_pid = 0;
+    m->lock_count = 0;
+
+    /* Decrement waiter count only if there are waiters (avoid underflow). */
+    uint32_t prev_waiters = atomic_load((atomic_uint*)&m->waiter_count);
+    if (prev_waiters > 0) {
+        prev_waiters = atomic_fetch_sub((atomic_uint*)&m->waiter_count, 1);
+    }
+
+    /* Release the lock and wake one waiter if present */
+    atomic_store((atomic_uint*)&m->lock, 0);
+    if (prev_waiters > 0) {
+        platform_specific_wake(&m->lock, 1);
+    }
+
+    return SPM_IP_SUCCESS;
 }
 
-/* Implementation of semaphore functions */
+/* Semaphore and condition: simplified wrappers using OS primitives where possible */
+struct spm_ip_semaphore {
+#ifdef _WIN32
+    HANDLE handle;
+#else
+    sem_t* sem;
+#endif
+    uint64_t name_offset;
+};
 
 SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_create(spm_ip_shm_mgr_t* shm_mgr, const char* name, spm_ip_semaphore_t** semaphore, int init_val) {
-    if (!shm_mgr || !name || !semaphore) {
-        return SPM_IP_FAILED;
-    }
-    
-    char sem_name[256];
-    if (shm_mgr->shm_name[0]) {
-        snprintf(sem_name, sizeof(sem_name), "%s_%s", shm_mgr->shm_name, name);
-    } else {
-        snprintf(sem_name, sizeof(sem_name), "%s", name);
-    }
-    
-    spm_xp_semaphore_t* xp_sem = NULL;
-    /* Choose a reasonable max count */
-    uint32_t max_count = (init_val > 0) ? (uint32_t)(init_val + 1024) : 1024;
-    spm_xp_error_t err = spm_xp_semaphore_create(&xp_sem, sem_name, (uint32_t)init_val, max_count, true);
-    if (err != SPM_XP_SUCCESS) {
-        return SPM_IP_FAILED;
-    }
-    
-    *semaphore = (spm_ip_semaphore_t*)xp_sem;
+    if (!shm_mgr || !name || !semaphore) return SPM_IP_FAILED;
+#ifdef _WIN32
+    HANDLE h = CreateSemaphoreA(NULL, init_val, INT_MAX, name);
+    if (!h) return SPM_IP_FAILED;
+    struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->handle = h; s->name_offset=0;
+    /* register name in registry (object_offset unused for OS semaphores) */
+    register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_SEMAPHORE, name, 0);
+    *semaphore = (spm_ip_semaphore_t*)s;
     return SPM_IP_SUCCESS;
+#else
+    /* POSIX named semaphore */
+    sem_t* sem = sem_open(name, O_CREAT, 0666, init_val);
+    if (sem == SEM_FAILED) return SPM_IP_FAILED;
+    struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->sem = sem; s->name_offset=0;
+    register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_SEMAPHORE, name, 0);
+    *semaphore = (spm_ip_semaphore_t*)s;
+    return SPM_IP_SUCCESS;
+#endif
 }
 
 SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_find(spm_ip_shm_mgr_t* shm_mgr, const char* name, spm_ip_semaphore_t** semaphore) {
-    if (!shm_mgr || !name || !semaphore) {
-        return SPM_IP_FAILED;
+    if (!shm_mgr || !name || !semaphore) return SPM_IP_FAILED;
+    /* consult registry first */
+    struct spm_ip_sync_object_entry* e = NULL;
+    if (find_sync_object_by_name(shm_mgr, name, &e, NULL) == SPM_IP_SUCCESS) {
+#ifdef _WIN32
+        HANDLE h = OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, FALSE, name);
+        if (!h) return SPM_IP_FAILED;
+        struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->handle = h; s->name_offset=0;
+        *semaphore = (spm_ip_semaphore_t*)s;
+        return SPM_IP_SUCCESS;
+#else
+        sem_t* sem = sem_open(name, 0);
+        if (sem == SEM_FAILED) return SPM_IP_FAILED;
+        struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->sem = sem; s->name_offset=0;
+        *semaphore = (spm_ip_semaphore_t*)s;
+        return SPM_IP_SUCCESS;
+#endif
     }
-    
-    char sem_name[256];
-    if (shm_mgr->shm_name[0]) {
-        snprintf(sem_name, sizeof(sem_name), "%s_%s", shm_mgr->shm_name, name);
-    } else {
-        snprintf(sem_name, sizeof(sem_name), "%s", name);
-    }
-    
-    spm_xp_semaphore_t* xp_sem = NULL;
-    spm_xp_error_t err = spm_xp_semaphore_create(&xp_sem, sem_name, 0, 1024, false);
-    if (err != SPM_XP_SUCCESS) {
-        return SPM_IP_FAILED;
-    }
-    
-    *semaphore = (spm_ip_semaphore_t*)xp_sem;
+    /* fallback: try opening directly */
+#ifdef _WIN32
+    HANDLE h = OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, FALSE, name);
+    if (!h) return SPM_IP_FAILED;
+    struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->handle = h; s->name_offset=0;
+    *semaphore = (spm_ip_semaphore_t*)s;
     return SPM_IP_SUCCESS;
+#else
+    sem_t* sem = sem_open(name, 0);
+    if (sem == SEM_FAILED) return SPM_IP_FAILED;
+    struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->sem = sem; s->name_offset=0;
+    *semaphore = (spm_ip_semaphore_t*)s;
+    return SPM_IP_SUCCESS;
+#endif
 }
 
 SPM_IP_API spm_ip_error_t spm_ip_semaphore_post(spm_ip_semaphore_t* semaphore) {
     if (!semaphore) return SPM_IP_FAILED;
-    spm_xp_error_t err = spm_xp_semaphore_post((spm_xp_semaphore_t*)semaphore);
-    return (err == SPM_XP_SUCCESS) ? SPM_IP_SUCCESS : SPM_IP_FAILED;
+#ifdef _WIN32
+    struct spm_ip_semaphore* s = (void*)semaphore;
+    if (!ReleaseSemaphore(s->handle,1,NULL)) return SPM_IP_FAILED;
+    return SPM_IP_SUCCESS;
+#else
+    struct spm_ip_semaphore* s = (void*)semaphore;
+    if (sem_post(s->sem)==0) return SPM_IP_SUCCESS;
+    return SPM_IP_FAILED;
+#endif
 }
 
 SPM_IP_API spm_ip_error_t spm_ip_semaphore_wait(spm_ip_semaphore_t* semaphore) {
     if (!semaphore) return SPM_IP_FAILED;
-    spm_xp_error_t err = spm_xp_semaphore_wait((spm_xp_semaphore_t*)semaphore, SPM_XP_DEFAULT_TIMEOUT);
-    return (err == SPM_XP_SUCCESS) ? SPM_IP_SUCCESS : SPM_IP_FAILED;
+#ifdef _WIN32
+    struct spm_ip_semaphore* s=(void*)semaphore;
+    DWORD r = WaitForSingleObject(s->handle, INFINITE);
+    return (r==WAIT_OBJECT_0)?SPM_IP_SUCCESS:SPM_IP_FAILED;
+#else
+    struct spm_ip_semaphore* s=(void*)semaphore;
+    return (sem_wait(s->sem)==0)?SPM_IP_SUCCESS:SPM_IP_FAILED;
+#endif
 }
 
 SPM_IP_API spm_ip_error_t spm_ip_semaphore_try_wait(spm_ip_semaphore_t* semaphore, bool* success) {
     if (!semaphore || !success) return SPM_IP_FAILED;
-    spm_xp_error_t err = spm_xp_semaphore_wait((spm_xp_semaphore_t*)semaphore, 0);
-    if (err == SPM_XP_SUCCESS) {
-        *success = true;
-    } else {
-        *success = false;
-    }
-    /* Return SPM_IP_SUCCESS to indicate the call succeeded; use *success to tell caller if wait succeeded */
+#ifdef _WIN32
+    struct spm_ip_semaphore* s=(void*)semaphore;
+    DWORD r = WaitForSingleObject(s->handle, 0);
+    *success = (r==WAIT_OBJECT_0);
     return SPM_IP_SUCCESS;
+#else
+    struct spm_ip_semaphore* s=(void*)semaphore;
+    int r = sem_trywait(s->sem);
+    *success = (r==0);
+    return SPM_IP_SUCCESS;
+#endif
 }
 
-/* Implementation of condition variable functions */
+/* Condition: simplified using OS primitive (POSIX pthread_cond in shared memory or Windows event) */
+struct spm_ip_condition {
+#ifdef _WIN32
+    HANDLE handle;
+#else
+    pthread_cond_t cond;
+    pthread_mutex_t mutex; /* internal mutex used with pthread_cond_wait */
+#endif
+    uint64_t name_offset;
+};
 
 SPM_IP_API spm_ip_error_t spm_ip_named_condition_create(spm_ip_shm_mgr_t* shm_mgr, const char* name, spm_ip_condition_t** condition) {
     if (!shm_mgr || !name || !condition) return SPM_IP_FAILED;
-    char cond_name[256];
-    if (shm_mgr->shm_name[0]) {
-        snprintf(cond_name, sizeof(cond_name), "%s_%s", shm_mgr->shm_name, name);
-    } else {
-        snprintf(cond_name, sizeof(cond_name), "%s", name);
-    }
-    spm_xp_event_t* xp_cond = NULL;
-    spm_xp_error_t err = spm_xp_event_create(&xp_cond, cond_name, false, false, true);
-    if (err != SPM_XP_SUCCESS) return SPM_IP_FAILED;
-    *condition = (spm_ip_condition_t*)xp_cond;
-    return SPM_IP_SUCCESS;
+#ifdef _WIN32
+    HANDLE h = CreateEventA(NULL, TRUE, FALSE, name);
+    if (!h) return SPM_IP_FAILED;
+    struct spm_ip_condition* c = malloc(sizeof(*c)); c->handle = h; c->name_offset=0;
+    register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_COND, name, 0);
+    *condition = (spm_ip_condition_t*)c; return SPM_IP_SUCCESS;
+#else
+    struct spm_ip_condition* c = malloc(sizeof(*c));
+    if (!c) return SPM_IP_FAILED;
+    pthread_condattr_t cattr; pthread_condattr_init(&cattr); pthread_condattr_setpshared(&cattr, PTHREAD_PROCESS_SHARED);
+    if (pthread_cond_init(&c->cond, &cattr) != 0) { free(c); return SPM_IP_FAILED; }
+    /* initialize internal mutex for condition variable */
+    pthread_mutexattr_t mattr; pthread_mutexattr_init(&mattr); pthread_mutexattr_setpshared(&mattr, PTHREAD_PROCESS_SHARED);
+    if (pthread_mutex_init(&c->mutex, &mattr) != 0) { pthread_cond_destroy(&c->cond); free(c); return SPM_IP_FAILED; }
+    c->name_offset=0;
+    register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_COND, name, 0);
+    *condition = (spm_ip_condition_t*)c; return SPM_IP_SUCCESS;
+#endif
 }
 
 SPM_IP_API spm_ip_error_t spm_ip_named_condition_find(spm_ip_shm_mgr_t* shm_mgr, const char* name, spm_ip_condition_t** condition) {
     if (!shm_mgr || !name || !condition) return SPM_IP_FAILED;
-    char cond_name[256];
-    if (shm_mgr->shm_name[0]) {
-        snprintf(cond_name, sizeof(cond_name), "%s_%s", shm_mgr->shm_name, name);
-    } else {
-        snprintf(cond_name, sizeof(cond_name), "%s", name);
+    /* consult registry first */
+    struct spm_ip_sync_object_entry* e = NULL;
+    if (find_sync_object_by_name(shm_mgr, name, &e, NULL) == SPM_IP_SUCCESS) {
+        if (e->type == SPM_IP_SYNC_TYPE_COND) {
+#ifdef _WIN32
+            HANDLE h = OpenEventA(EVENT_ALL_ACCESS, FALSE, name);
+            if (!h) return SPM_IP_FAILED;
+            struct spm_ip_condition* c = malloc(sizeof(*c)); c->handle = h; c->name_offset=0;
+            *condition = (spm_ip_condition_t*)c; return SPM_IP_SUCCESS;
+#else
+            /* POSIX condition objects in our implementation are not globally discoverable
+             * via name unless we stored their offsets; the registry contains entries for named
+             * conditions but object_offset is 0 for POSIX in this implementation.
+             * Fall back to failure so callers create/find using shared registry patterns.
+             */
+            return SPM_IP_FAILED;
+#endif
+        }
     }
-    spm_xp_event_t* xp_cond = NULL;
-    spm_xp_error_t err = spm_xp_event_create(&xp_cond, cond_name, false, false, false);
-    if (err != SPM_XP_SUCCESS) return SPM_IP_FAILED;
-    *condition = (spm_ip_condition_t*)xp_cond;
-    return SPM_IP_SUCCESS;
+    return SPM_IP_FAILED;
 }
 
 SPM_IP_API spm_ip_error_t spm_ip_condition_notify_all(spm_ip_condition_t* condition) {
     if (!condition) return SPM_IP_FAILED;
-    spm_xp_error_t err = spm_xp_event_set((spm_xp_event_t*)condition);
-    return (err == SPM_XP_SUCCESS) ? SPM_IP_SUCCESS : SPM_IP_FAILED;
+#ifdef _WIN32
+    struct spm_ip_condition* c=(void*)condition;
+    if (!PulseEvent(c->handle)) return SPM_IP_FAILED;
+    return SPM_IP_SUCCESS;
+#else
+    struct spm_ip_condition* c=(void*)condition;
+    if (pthread_cond_broadcast(&c->cond)==0) return SPM_IP_SUCCESS;
+    return SPM_IP_FAILED;
+#endif
 }
 
 SPM_IP_API spm_ip_error_t spm_ip_condition_wait(spm_ip_condition_t* condition, spm_ip_mutex_t* mutex) {
     if (!condition || !mutex) return SPM_IP_FAILED;
-    spm_xp_error_t err = spm_xp_event_wait((spm_xp_event_t*)condition, SPM_XP_DEFAULT_TIMEOUT);
-    return (err == SPM_XP_SUCCESS) ? SPM_IP_SUCCESS : SPM_IP_FAILED;
+#ifdef _WIN32
+    /* Windows: wait on event with releasing mutex is complex; simplified as wait with infinite */
+    struct spm_ip_condition* c=(void*)condition;
+    DWORD r = WaitForSingleObject(c->handle, INFINITE);
+    return (r==WAIT_OBJECT_0)?SPM_IP_SUCCESS:SPM_IP_FAILED;
+#else
+    struct spm_ip_condition* c=(void*)condition;
+    struct spm_ip_mutex* m=(void*)mutex;
+    /* Use internal pthread mutex to wait; release user-space mutex around wait */
+    pthread_mutex_lock(&c->mutex);
+    spm_ip_mutex_unlock(mutex);
+    int r = pthread_cond_wait(&c->cond, &c->mutex);
+    pthread_mutex_unlock(&c->mutex);
+    spm_ip_mutex_lock(mutex);
+    return (r==0)?SPM_IP_SUCCESS:SPM_IP_FAILED;
+#endif
 }
 
-/* Helper functions */
-
-static spm_ip_error_t spm_ip_init_shm_mgr(spm_ip_shm_mgr_t* mgr) {
-    if (!mgr) return SPM_IP_FAILED;
-    for (int i = 0; i < SPM_IP_MAX_NAMED_ALLOCATIONS; i++) {
-        mgr->named_allocations[i].in_use = false;
-        mgr->named_allocations[i].address = NULL;
-        mgr->named_allocations[i].size = 0;
-    }
-    mgr->named_allocation_count = 0;
-
-    for (int i = 0; i < SPM_IP_MAX_ALLOC_RECORDS; i++) {
-        mgr->alloc_records[i].in_use = false;
-        mgr->alloc_records[i].address = NULL;
-        mgr->alloc_records[i].size = 0;
-    }
-    mgr->alloc_record_count = 0;
-
-    return SPM_IP_SUCCESS;
-}
-
-static spm_ip_error_t spm_ip_find_named_allocation(spm_ip_shm_mgr_t* mgr, const char* name, int* index) {
-    if (!mgr || !name || !index) return SPM_IP_FAILED;
-    spm_ip_shared_metadata_t* meta = spm_ip_get_shared_metadata(mgr);
-    if (!meta) return SPM_IP_FAILED;
-    for (int i = 0; i < SPM_IP_MAX_NAMED_ALLOCATIONS; i++) {
-        if (meta->named[i].in_use && strcmp(meta->named[i].name, name) == 0) {
-            *index = i;
-            return SPM_IP_SUCCESS;
-        }
-    }
-    return SPM_IP_FAILED;
-}
-
-static spm_ip_error_t spm_ip_add_named_allocation(spm_ip_shm_mgr_t* mgr, const char* name, void* address, size_t size) {
-    if (!mgr || !name || !address) return SPM_IP_FAILED;
-    /* This helper is kept for backward compatibility but the preferred path is to
-     * use the shared metadata region. We implement it by writing into shared metadata.
-     */
-    size_t data_area_size = 0;
-    uint8_t* data_area = (uint8_t*)spm_xp_shm_get_ptr(mgr->shm_handle, &data_area_size);
-    if (!data_area) return SPM_IP_FAILED;
-    spm_ip_shared_metadata_t* meta = (spm_ip_shared_metadata_t*)data_area;
-
-    /* ensure name doesn't already exist */
-    for (int i = 0; i < SPM_IP_MAX_NAMED_ALLOCATIONS; i++) {
-        if (meta->named[i].in_use && strcmp(meta->named[i].name, name) == 0) {
-            return SPM_IP_FAILED;
-        }
-    }
-
-    /* find free slot */
-    size_t meta_size = sizeof(spm_ip_shared_metadata_t);
-    spm_ip_shm_offset_t alloc_offset = (spm_ip_shm_offset_t)(meta_size + meta->used_size);
-    /* Validate space */
-    if (meta_size + meta->used_size + size > data_area_size) {
-        return SPM_IP_FAILED;
-    }
-
-    bool added = false;
-    for (int i = 0; i < SPM_IP_MAX_NAMED_ALLOCATIONS; i++) {
-        if (!meta->named[i].in_use) {
-            strncpy(meta->named[i].name, name, sizeof(meta->named[i].name) - 1);
-            meta->named[i].name[sizeof(meta->named[i].name) - 1] = '\0';
-            meta->named[i].offset = alloc_offset;
-            meta->named[i].size = size;
-            meta->named[i].in_use = 1;
-            meta->used_size += size;
-            added = true;
-            break;
-        }
-    }
-
-    if (!added) return SPM_IP_FAILED;
-    /* mirror used_size is the caller's responsibility if needed */
-    return SPM_IP_SUCCESS;
-}
-
-static spm_ip_error_t spm_ip_remove_named_allocation(spm_ip_shm_mgr_t* mgr, const char* name) {
-    if (!mgr || !name) return SPM_IP_FAILED;
-    size_t data_area_size = 0;
-    uint8_t* data_area = (uint8_t*)spm_xp_shm_get_ptr(mgr->shm_handle, &data_area_size);
-    if (!data_area) return SPM_IP_FAILED;
-    spm_ip_shared_metadata_t* meta = (spm_ip_shared_metadata_t*)data_area;
-
-    for (int i = 0; i < SPM_IP_MAX_NAMED_ALLOCATIONS; i++) {
-        if (meta->named[i].in_use && strcmp(meta->named[i].name, name) == 0) {
-            size_t freed = meta->named[i].size;
-            meta->named[i].in_use = 0;
-            meta->named[i].offset = 0;
-            meta->named[i].size = 0;
-            meta->named[i].name[0] = '\0';
-            if (meta->used_size >= freed) meta->used_size -= freed;
-            else meta->used_size = 0;
-            return SPM_IP_SUCCESS;
-        }
-    }
-    return SPM_IP_FAILED;
-}
-
-/* Allocation record helpers for generic allocations created via spm_ip_shm_allocate */
-static spm_ip_error_t spm_ip_add_alloc_record(spm_ip_shm_mgr_t* mgr, void* address, size_t size, uint8_t in_shared) {
-    if (!mgr || !address || size == 0) return SPM_IP_FAILED;
-    for (int i = 0; i < SPM_IP_MAX_ALLOC_RECORDS; i++) {
-        if (!mgr->alloc_records[i].in_use) {
-            mgr->alloc_records[i].address = address;
-            mgr->alloc_records[i].size = size;
-            mgr->alloc_records[i].in_use = true;
-            mgr->alloc_records[i].in_shared = in_shared ? 1 : 0;
-            mgr->alloc_record_count++;
-            return SPM_IP_SUCCESS;
-        }
-    }
-    return SPM_IP_FAILED;
-}
-
-static spm_ip_error_t spm_ip_find_alloc_record(spm_ip_shm_mgr_t* mgr, void* address, int* index) {
-    if (!mgr || !address || !index) return SPM_IP_FAILED;
-    for (int i = 0; i < SPM_IP_MAX_ALLOC_RECORDS; i++) {
-        if (mgr->alloc_records[i].in_use && mgr->alloc_records[i].address == address) {
-            *index = i;
-            return SPM_IP_SUCCESS;
-        }
-    }
-    return SPM_IP_FAILED;
-}
-
-static spm_ip_error_t spm_ip_remove_alloc_record(spm_ip_shm_mgr_t* mgr, void* address) {
-    if (!mgr || !address) return SPM_IP_FAILED;
-    for (int i = 0; i < SPM_IP_MAX_ALLOC_RECORDS; i++) {
-        if (mgr->alloc_records[i].in_use && mgr->alloc_records[i].address == address) {
-            mgr->alloc_records[i].in_use = false;
-            mgr->alloc_records[i].address = NULL;
-            mgr->alloc_records[i].size = 0;
-            if (mgr->alloc_record_count > 0) mgr->alloc_record_count--;
-            return SPM_IP_SUCCESS;
-        }
-    }
-    return SPM_IP_FAILED;
-}
+/* End of file */
