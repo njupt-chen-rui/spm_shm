@@ -158,14 +158,15 @@ if(BUILD_TESTS)
     if(TARGET spm_ip_producer AND TARGET spm_ip_consumer)
         # Use platform-specific invocation to avoid using shell background (&) which breaks on Windows/multi-config.
         if(WIN32)
-            # On Windows use cmd to start producer in background, sleep briefly, then run consumer.
+            # On Windows: invoke PowerShell to start producer in background, sleep briefly, then run consumer.
+            # Start-Process without conflicting options; then sleep and invoke consumer.
             add_test(NAME ProducerConsumerTest
-                     COMMAND cmd /C "start \"\" /B \"$<TARGET_FILE:spm_ip_producer>\" --count 10 --interval 100 & timeout /T 1 /NOBREAK > NUL & \"$<TARGET_FILE:spm_ip_consumer>\" --count 10")
+                     COMMAND PowerShell -NoProfile -NonInteractive -Command "& { Start-Process -FilePath \"$<TARGET_FILE:spm_ip_producer>\" -ArgumentList '--count','10','--interval','100'; Start-Sleep -Seconds 1; & \"$<TARGET_FILE:spm_ip_consumer>\" --count 10 }")
         else()
-            # On Unix-like systems use /bin/sh -c to background producer then run consumer.
-            # Quote the executable paths inside the shell command to handle spaces and avoid unterminated-quote errors.
+            # On Unix-like systems: run producer in background, sleep briefly, then run consumer.
+            # Simpler quoting avoids nested escaped quotes which CMake can mis-handle.
             add_test(NAME ProducerConsumerTest
-                     COMMAND /bin/sh -c "\"$<TARGET_FILE:spm_ip_producer>\" --count 10 --interval 100 & sleep 1; \"$<TARGET_FILE:spm_ip_consumer>\" --count 10")
+                     COMMAND /bin/sh -c "$<TARGET_FILE:spm_ip_producer> --count 10 --interval 100 & sleep 1; $<TARGET_FILE:spm_ip_consumer> --count 10")
         endif()
     endif()
 endif()
