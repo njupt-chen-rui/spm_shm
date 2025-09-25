@@ -1231,7 +1231,31 @@ SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_create(spm_ip_shm_mgr_t* shm_mg
     *semaphore = (spm_ip_semaphore_t*)s;
     return SPM_IP_SUCCESS;
 #else
-    /* POSIX: allocate shared-memory inline semaphore */
+    /* POSIX: attempt to honor existing registry entry first to avoid creating
+     * duplicate semaphore objects that other processes will use.
+     *
+     * If a registry entry exists with a non-zero object_offset, return a pointer
+     * to that inline semaphore instead of allocating a new one. This prevents
+     * create/find races where multiple processes create separate inline semaphores
+     * but the registry points at one of them, causing post/wait to operate on
+     * different semaphore instances (deadlock).
+     */
+
+    /* Check registry for existing semaphore entry */
+    struct spm_ip_sync_object_entry* existing = NULL;
+    if (find_sync_object_by_name(shm_mgr, name, &existing, NULL) == SPM_IP_SUCCESS) {
+        if (existing->type == SPM_IP_SYNC_TYPE_SEMAPHORE && existing->object_offset != 0) {
+            void* p = offset_to_ptr(shm_mgr, (spm_ip_shm_offset_t)existing->object_offset);
+            if (p) {
+                fprintf(stderr, "named_semaphore_create: registry already has semaphore '%s' at offset=%llu -> %p, returning existing\n",
+                        name, (unsigned long long)existing->object_offset, p);
+                *semaphore = (spm_ip_semaphore_t*)p;
+                return SPM_IP_SUCCESS;
+            }
+        }
+    }
+
+    /* No existing usable registry entry: allocate a new inline semaphore in shared memory */
     size_t n = strlen(name);
     size_t sz = sizeof(struct spm_ip_semaphore) + n + 1;
     void* mem;
@@ -1251,8 +1275,32 @@ SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_create(spm_ip_shm_mgr_t* shm_mg
     char* sname = (char*)(s + 1);
     memcpy(sname, name, n + 1);
     s->name_offset = ptr_to_offset(shm_mgr, s);
-    /* register into sync-object registry with object_offset pointing to the shared object */
-    register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_SEMAPHORE, name, s->name_offset);
+
+    /* Attempt to register into the sync-object registry. If registration fails
+     * because an existing entry with a non-zero object_offset is present (race),
+     * prefer the existing registered object and clean up the one just created.
+     */
+    if (register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_SEMAPHORE, name, s->name_offset) != SPM_IP_SUCCESS) {
+        /* Try to find the existing registry entry and use it if available */
+        struct spm_ip_sync_object_entry* e = NULL;
+        if (find_sync_object_by_name(shm_mgr, name, &e, NULL) == SPM_IP_SUCCESS && e->type == SPM_IP_SYNC_TYPE_SEMAPHORE && e->object_offset != 0) {
+            void* p = offset_to_ptr(shm_mgr, (spm_ip_shm_offset_t)e->object_offset);
+            if (p) {
+                /* Cleanup newly created semaphore and return existing one */
+                sem_destroy(&s->sem_inline);
+                spm_ip_shm_deallocate(shm_mgr, mem);
+                fprintf(stderr, "named_semaphore_create: race detected, using existing registry entry at offset=%llu -> %p\n",
+                        (unsigned long long)e->object_offset, p);
+                *semaphore = (spm_ip_semaphore_t*)p;
+                return SPM_IP_SUCCESS;
+            }
+        }
+        /* Registration failed and no usable existing entry found: cleanup and fail */
+        sem_destroy(&s->sem_inline);
+        spm_ip_shm_deallocate(shm_mgr, mem);
+        return SPM_IP_FAILED;
+    }
+
     fprintf(stderr, "named_semaphore_create: name='%s' object_offset=%llu mem_ptr=%p init_val=%d (inline)\n",
             name, (unsigned long long)s->name_offset, (void*)s, init_val);
     *semaphore = (spm_ip_semaphore_t*)s;

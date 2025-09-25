@@ -70,7 +70,8 @@ int main(void) {
             shm_unlink(SHM_NAME);
             shm_unlink(alt_name);
             if (spm_ip_create_shm(&parent_mgr, SHM_NAME, shm_size) != SPM_IP_SUCCESS) {
-                fprintf(stderr, "parent: create_shm failed after retry\n");
+                fprintf(stderr, "parent (pid=%d): create_shm failed after retry\n", (int)getpid());
+                fflush(stderr);
                 return 1;
             }
         }
@@ -79,17 +80,23 @@ int main(void) {
     // Create named mutex and semaphore
     spm_ip_mutex_t* pmutex = NULL;
     if (spm_ip_named_mutex_create(parent_mgr, "mp_mutex", &pmutex) != SPM_IP_SUCCESS) {
-        fprintf(stderr, "parent: named_mutex_create failed\n");
+        fprintf(stderr, "parent (pid=%d): named_mutex_create failed\n", (int)getpid());
+        fflush(stderr);
         spm_ip_destroy_shm(&parent_mgr, SHM_NAME);
         return 2;
     }
+    fprintf(stderr, "parent (pid=%d): named_mutex_create succeeded, mutex=%p\n", (int)getpid(), (void*)pmutex);
+    fflush(stderr);
 
     spm_ip_semaphore_t* psem = NULL;
     if (spm_ip_named_semaphore_create(parent_mgr, "mp_sem", &psem, 0) != SPM_IP_SUCCESS) {
-        fprintf(stderr, "parent: named_semaphore_create failed\n");
+        fprintf(stderr, "parent (pid=%d): named_semaphore_create failed\n", (int)getpid());
+        fflush(stderr);
         spm_ip_destroy_shm(&parent_mgr, SHM_NAME);
         return 3;
     }
+    fprintf(stderr, "parent (pid=%d): named_semaphore_create succeeded, sem=%p\n", (int)getpid(), (void*)psem);
+    fflush(stderr);
 
     pid_t pids[CHILD_COUNT];
 
@@ -105,58 +112,89 @@ int main(void) {
             // Child
             spm_ip_shm_mgr_t* child_mgr = NULL;
             if (spm_ip_open_shm(&child_mgr, SHM_NAME) != SPM_IP_SUCCESS) {
-                fprintf(stderr, "child %d: open_shm failed\n", i);
+                fprintf(stderr, "child %d (pid=%d): open_shm failed\n", i, (int)getpid());
+                fflush(stderr);
                 return 10 + i;
             }
+            fprintf(stderr, "child %d (pid=%d): open_shm succeeded, child_mgr=%p\n", i, (int)getpid(), (void*)child_mgr);
+            fflush(stderr);
 
             // find mutex & semaphore by name
             spm_ip_mutex_t* cmutex = NULL;
             if (spm_ip_named_mutex_find(child_mgr, "mp_mutex", &cmutex) != SPM_IP_SUCCESS) {
-                fprintf(stderr, "child %d: named_mutex_find failed\n", i);
+                fprintf(stderr, "child %d (pid=%d): named_mutex_find failed\n", i, (int)getpid());
+                fflush(stderr);
                 spm_ip_delete_shm_mgr(&child_mgr);
                 return 20 + i;
             }
+            fprintf(stderr, "child %d (pid=%d): named_mutex_find succeeded, cmutex=%p\n", i, (int)getpid(), (void*)cmutex);
+            fflush(stderr);
 
             spm_ip_semaphore_t* csem = NULL;
             if (spm_ip_named_semaphore_find(child_mgr, "mp_sem", &csem) != SPM_IP_SUCCESS) {
-                fprintf(stderr, "child %d: named_semaphore_find failed\n", i);
+                fprintf(stderr, "child %d (pid=%d): named_semaphore_find failed\n", i, (int)getpid());
+                fflush(stderr);
                 spm_ip_delete_shm_mgr(&child_mgr);
                 return 30 + i;
             }
+            fprintf(stderr, "child %d (pid=%d): named_semaphore_find succeeded, csem=%p\n", i, (int)getpid(), (void*)csem);
+            fflush(stderr);
 
             // Lock mutex (this should block other lockers)
+            fprintf(stderr, "child %d (pid=%d): attempting mutex_lock on %p\n", i, (int)getpid(), (void*)cmutex);
+            fflush(stderr);
             if (spm_ip_mutex_lock(cmutex) != SPM_IP_SUCCESS) {
-                fprintf(stderr, "child %d: mutex_lock failed\n", i);
+                fprintf(stderr, "child %d (pid=%d): mutex_lock failed\n", i, (int)getpid());
+                fflush(stderr);
                 spm_ip_delete_shm_mgr(&child_mgr);
                 return 40 + i;
             }
+            fprintf(stderr, "child %d (pid=%d): mutex_lock succeeded\n", i, (int)getpid());
+            fflush(stderr);
 
             // Create a named allocation and write a message
             char objname[64];
             snprintf(objname, sizeof(objname), "child_obj_%d", i);
             void* addr = NULL;
             if (spm_ip_shm_named_allocate(child_mgr, objname, 256, &addr) != SPM_IP_SUCCESS) {
-                fprintf(stderr, "child %d: named_allocate failed\n", i);
+                fprintf(stderr, "child %d (pid=%d): named_allocate failed\n", i, (int)getpid());
+                fflush(stderr);
                 spm_ip_mutex_unlock(cmutex);
                 spm_ip_delete_shm_mgr(&child_mgr);
                 return 50 + i;
             }
             snprintf((char*)addr, 256, "hello from child %d (pid=%d)", i, (int)getpid());
+            fprintf(stderr, "child %d (pid=%d): named_allocate '%s' -> %p, wrote: '%s'\n", i, (int)getpid(), objname, addr, (char*)addr);
+            fflush(stderr);
 
-            // Signal parent via semaphore that we have finished creating the object
-            if (spm_ip_semaphore_post(csem) != SPM_IP_SUCCESS) {
-                fprintf(stderr, "child %d: semaphore_post failed\n", i);
-                // continue cleanup
-            }
-
-            // hold the mutex briefly to test cross-process mutex semantics
-            usleep(100000); // 100ms
-
+            // Release mutex before notifying parent so parent won't block trying to access
+            // or free named objects while we still hold the mutex.
+            fprintf(stderr, "child %d (pid=%d): about to unlock mutex %p\n", i, (int)getpid(), (void*)cmutex);
+            fflush(stderr);
             if (spm_ip_mutex_unlock(cmutex) != SPM_IP_SUCCESS) {
-                fprintf(stderr, "child %d: mutex_unlock failed\n", i);
+                fprintf(stderr, "child %d (pid=%d): mutex_unlock failed\n", i, (int)getpid());
+                fflush(stderr);
+                // proceed to notify parent even if unlock reported failure; avoid holding lock.
+            } else {
+                fprintf(stderr, "child %d (pid=%d): mutex_unlock succeeded\n", i, (int)getpid());
+                fflush(stderr);
             }
-
+    
+            // Signal parent via semaphore that we have finished creating the object
+            fprintf(stderr, "child %d (pid=%d): about to semaphore_post %p\n", i, (int)getpid(), (void*)csem);
+            fflush(stderr);
+            if (spm_ip_semaphore_post(csem) != SPM_IP_SUCCESS) {
+                fprintf(stderr, "child %d (pid=%d): semaphore_post failed\n", i, (int)getpid());
+                fflush(stderr);
+                // continue cleanup
+            } else {
+                fprintf(stderr, "child %d (pid=%d): semaphore_post succeeded\n", i, (int)getpid());
+                fflush(stderr);
+            }
+    
             // close mapping in child
+            fprintf(stderr, "child %d (pid=%d): child exiting with code 0\n", i, (int)getpid());
+            fflush(stderr);
             spm_ip_delete_shm_mgr(&child_mgr);
             return 0;
         } else {
@@ -168,7 +206,11 @@ int main(void) {
     // Parent: wait for CHILD_COUNT posts on semaphore
     for (int i = 0; i < CHILD_COUNT; ++i) {
         if (spm_ip_semaphore_wait(psem) != SPM_IP_SUCCESS) {
-            fprintf(stderr, "parent: semaphore_wait failed\n");
+            fprintf(stderr, "parent (pid=%d): semaphore_wait failed at iteration %d\n", (int)getpid(), i);
+            fflush(stderr);
+        } else {
+            fprintf(stderr, "parent (pid=%d): semaphore_wait returned for iteration %d\n", (int)getpid(), i);
+            fflush(stderr);
         }
     }
 
@@ -177,13 +219,22 @@ int main(void) {
         char objname[64];
         snprintf(objname, sizeof(objname), "child_obj_%d", i);
         void* found = NULL;
+        fprintf(stderr, "parent (pid=%d): looking for name '%s'\n", (int)getpid(), objname);
+        fflush(stderr);
         if (spm_ip_find_address_by_name(parent_mgr, objname, &found) != SPM_IP_SUCCESS) {
-            fprintf(stderr, "parent: find_address_by_name failed for %s\n", objname);
+            fprintf(stderr, "parent (pid=%d): find_address_by_name failed for %s\n", (int)getpid(), objname);
+            fflush(stderr);
         } else {
+            fprintf(stderr, "parent (pid=%d): find_address_by_name succeeded for %s -> %p\n", (int)getpid(), objname, found);
+            fflush(stderr);
             printf("parent: found %s -> '%s'\n", objname, (char*)found);
             // cleanup named object
             if (spm_ip_shm_named_deallocate(parent_mgr, objname) != SPM_IP_SUCCESS) {
-                fprintf(stderr, "parent: named_deallocate failed for %s\n", objname);
+                fprintf(stderr, "parent (pid=%d): named_deallocate failed for %s\n", (int)getpid(), objname);
+                fflush(stderr);
+            } else {
+                fprintf(stderr, "parent (pid=%d): named_deallocate succeeded for %s\n", (int)getpid(), objname);
+                fflush(stderr);
             }
         }
     }
@@ -191,7 +242,17 @@ int main(void) {
     // Wait for all children to exit
     for (int i = 0; i < CHILD_COUNT; ++i) {
         int status = 0;
+        fprintf(stderr, "parent (pid=%d): waiting for child pid=%d\n", (int)getpid(), (int)pids[i]);
+        fflush(stderr);
         waitpid(pids[i], &status, 0);
+        if (WIFEXITED(status)) {
+            fprintf(stderr, "parent (pid=%d): child pid=%d exited with code %d\n", (int)getpid(), (int)pids[i], WEXITSTATUS(status));
+        } else if (WIFSIGNALED(status)) {
+            fprintf(stderr, "parent (pid=%d): child pid=%d terminated by signal %d\n", (int)getpid(), (int)pids[i], WTERMSIG(status));
+        } else {
+            fprintf(stderr, "parent (pid=%d): child pid=%d wait returned status 0x%x\n", (int)getpid(), (int)pids[i], status);
+        }
+        fflush(stderr);
     }
 
     // Cleanup semaphore and mutex (note: sem created via sem_open, need to unlink via destroy_shm which does shm_unlink,
