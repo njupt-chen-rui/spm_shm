@@ -1,11 +1,12 @@
 /* src/spm_ip_shm.c
  *
- * Implementation of shared memory manager per include/spm_ip_shm.h and design doc.
+ * 跨平台共享内存管理器的实现，基于 include/spm_ip_shm.h 和设计文档。
+ * 该实现提供了在 Windows 和 POSIX 系统（如 Linux）上的共享内存管理功能，
+ * 包括内存分配、命名分配、互斥量、信号量和条件变量等同步原语。
  */
 
-/* Ensure SPM_XP_SHM_EXPORTS is defined when building the library on Windows so
- * functions are exported (dllexport) rather than imported (dllimport). If the
- * build system already defines this macro, this has no effect.
+/* 确保在 Windows 上构建库时定义 SPM_XP_SHM_EXPORTS，这样函数会被导出（dllexport）
+ * 而不是导入（dllimport）。如果构建系统已经定义了这个宏，则此操作无效。
  */
 #ifdef _WIN32
 #  ifndef SPM_XP_SHM_EXPORTS
@@ -74,109 +75,156 @@ static inline uint32_t atomic_exchange(atomic_uint* obj, uint32_t v) {
 #include <pthread.h>
 #endif
 
-#define SPM_IP_MAGIC_NUMBER 0x534D5049u
-#define SPM_IP_VERSION_MAJOR 1
-#define SPM_IP_VERSION_MINOR 0
-#define SPM_IP_MIN_ALLOC_GRANULARITY 64
-#define SPM_IP_MIN_ALIGNMENT 8
-#define SPM_IP_MIN_BLOCK_SIZE 128
+#define SPM_IP_MAGIC_NUMBER 0x534D5049u  /* 共享内存魔数，用于验证共享内存的有效性 */
+#define SPM_IP_VERSION_MAJOR 1           /* 主版本号 */
+#define SPM_IP_VERSION_MINOR 0           /* 次版本号 */
+#define SPM_IP_MIN_ALLOC_GRANULARITY 64  /* 最小分配粒度，所有分配的大小必须是此值的倍数 */
+#define SPM_IP_MIN_ALIGNMENT 8           /* 最小对齐要求，所有分配的地址必须按此值对齐 */
+#define SPM_IP_MIN_BLOCK_SIZE 128        /* 最小块大小，小于此值的分配会被合并到更大的块中 */
 
-/* metadata header (matches design) */
+/* 元数据头部结构体（与设计文档匹配）
+ * 该结构体位于共享内存的起始位置，包含了共享内存的所有管理信息。
+ * 它用于验证共享内存的有效性，跟踪内存使用情况，以及管理命名分配和同步对象。
+ */
 struct spm_ip_metadata_header {
-    uint32_t magic;
-    uint16_t version_major;
-    uint16_t version_minor;
-    uint32_t checksum;
-    uint64_t create_time;
-    uint64_t total_size;
-    uint64_t metadata_size;
-    uint64_t data_offset;
-    uint64_t free_size;
-    uint64_t allocated_size;
-    uint64_t alloc_count;
-    uint64_t free_list_head;
-    uint32_t name_index_size;
-    uint32_t name_index_count;
-    uint32_t name_index_capacity;
-    uint32_t name_bucket_count;
-    uint64_t name_index_offset;
-    uint32_t sync_obj_count;
-    uint32_t sync_obj_capacity;
-    uint64_t sync_obj_offset;
-    uint32_t platform_id;
-    uint32_t page_size;
-    uint64_t reserved;
+    uint32_t magic;           /* 魔数，用于验证共享内存的有效性 */
+    uint16_t version_major;   /* 主版本号 */
+    uint16_t version_minor;   /* 次版本号 */
+    uint32_t checksum;        /* 校验和，用于验证元数据的完整性 */
+    uint64_t create_time;     /* 创建时间（毫秒） */
+    uint64_t total_size;      /* 共享内存总大小 */
+    uint64_t metadata_size;   /* 元数据区域大小 */
+    uint64_t data_offset;     /* 数据区域起始偏移量 */
+    uint64_t free_size;       /* 空闲内存大小 */
+    uint64_t allocated_size;  /* 已分配内存大小 */
+    uint64_t alloc_count;     /* 分配计数 */
+    uint64_t free_list_head;  /* 空闲链表头部偏移量 */
+    uint32_t name_index_size; /* 名称索引区域大小 */
+    uint32_t name_index_count;/* 名称索引条目计数 */
+    uint32_t name_index_capacity; /* 名称索引区域容量 */
+    uint32_t name_bucket_count;    /* 名称哈希桶数量 */
+    uint64_t name_index_offset;    /* 名称索引区域偏移量 */
+    uint32_t sync_obj_count;       /* 同步对象计数 */
+    uint32_t sync_obj_capacity;    /* 同步对象容量 */
+    uint64_t sync_obj_offset;      /* 同步对象区域偏移量 */
+    uint32_t platform_id;          /* 平台标识符 */
+    uint32_t page_size;            /* 页面大小 */
+    uint64_t reserved;             /* 保留字段，用于未来扩展 */
 };
 
-/* block header/footer */
+/* 块头部和尾部结构体
+ * 这些结构体用于管理共享内存中的分配块。每个分配块都有一个头部和一个尾部，
+ * 用于实现边界标记算法，便于内存块的合并和分裂。
+ */
 struct spm_ip_block_header {
-    uint64_t size;
-    uint32_t flags;
-    uint32_t checksum;
-    uint64_t prev_offset;
-    uint64_t next_offset;
+    uint64_t size;        /* 块大小（包括头部和尾部） */
+    uint32_t flags;       /* 块标志，0表示空闲，1表示已分配 */
+    uint32_t checksum;    /* 校验和，用于验证块头部的完整性 */
+    uint64_t prev_offset; /* 前一个块的偏移量，用于双向链表 */
+    uint64_t next_offset; /* 后一个块的偏移量，用于双向链表 */
 };
 
 struct spm_ip_block_footer {
-    uint64_t size;
-    uint32_t flags;
-    uint32_t checksum;
+    uint64_t size;        /* 块大小（与头部相同，用于反向遍历） */
+    uint32_t flags;       /* 块标志（与头部相同） */
+    uint32_t checksum;    /* 校验和，用于验证块尾部的完整性 */
 };
 
-/* hash bucket & node */
+/* 哈希桶和节点结构体
+ * 这些结构体用于实现命名分配的哈希表。哈希桶存储了具有相同哈希值的节点链表，
+ * 每个节点包含了一个名称和对应的数据偏移量。
+ */
 struct spm_ip_hash_bucket {
-    uint64_t head_offset;
-    uint32_t count;
-    uint32_t lock;
+    uint64_t head_offset;  /* 链表头节点的偏移量 */
+    uint32_t count;        /* 链表中的节点数量 */
+    uint32_t lock;         /* 桶锁，用于并发访问控制 */
 };
 
 struct spm_ip_hash_node {
-    uint64_t next_offset;
-    uint32_t name_length;
-    uint32_t checksum;
-    uint64_t data_offset;
-    /* flexible array for name follows */
+    uint64_t next_offset;  /* 下一个节点的偏移量 */
+    uint32_t name_length;  /* 名称长度 */
+    uint32_t checksum;     /* 校验和，用于验证节点的完整性 */
+    uint64_t data_offset;  /* 数据偏移量，指向实际分配的内存 */
+    /* 柔性数组，用于存储名称字符串 */
 };
 
-/* sync object dir entry */
+/* 同步对象目录条目结构体
+ * 该结构体用于注册和查找同步对象（互斥量、信号量、条件变量）。
+ * 每个条目包含同步对象的类型、名称和偏移量。
+ */
 struct spm_ip_sync_object_entry {
-    uint32_t type;
-    uint32_t name_length;
-    uint64_t object_offset;
-    /* name follows */
+    uint32_t type;          /* 同步对象类型：1=互斥量，2=信号量，3=条件变量 */
+    uint32_t name_length;   /* 名称长度 */
+    uint64_t object_offset; /* 对象偏移量，指向同步对象在共享内存中的位置 */
+    /* 名称字符串紧随其后 */
 };
 
-/* manager structure (opaque to callers) */
+/* 共享内存管理器结构体（对调用者不透明）
+ * 该结构体是共享内存管理的主要对象，包含了管理共享内存所需的所有信息。
+ * 它在创建或打开共享内存时被分配，并在删除共享内存时被释放。
+ */
 struct spm_ip_shm_mgr {
-    void* base_address;
-    size_t size;
+    void* base_address;                     /* 共享内存基地址 */
+    size_t size;                            /* 共享内存大小 */
 #ifdef _WIN32
-    HANDLE platform_handle;
+    HANDLE platform_handle;                 /* Windows 平台句柄 */
 #else
-    int fd;
+    int fd;                                 /* POSIX 文件描述符 */
 #endif
-    struct spm_ip_metadata_header* metadata;
-    /* simple global lock stored in metadata area at fixed offset after header */
-    uint32_t* global_lock;
-    struct spm_ip_hash_bucket* name_buckets;
-    void* name_nodes_area;
-    void* sync_obj_area;
+    struct spm_ip_metadata_header* metadata;/* 元数据头部指针 */
+    /* 简单的全局锁，存储在元数据区域中头部之后的固定偏移量处 */
+    uint32_t* global_lock;                  /* 全局锁指针 */
+    struct spm_ip_hash_bucket* name_buckets;/* 名称哈希桶数组指针 */
+    void* name_nodes_area;                  /* 名称节点区域指针 */
+    void* sync_obj_area;                    /* 同步对象区域指针 */
 };
 
-/* helpers */
+/* 辅助函数 */
+/* 向上对齐函数
+ * 将值 v 向上对齐到 a 的倍数
+ * 参数：
+ *   v - 需要对齐的值
+ *   a - 对齐基数
+ * 返回值：
+ *   对齐后的值
+ */
 static inline size_t align_up(size_t v, size_t a) { return (v + (a-1)) & ~(a-1); }
 
+/* 指针转偏移量函数
+ * 将共享内存中的指针转换为相对于基地址的偏移量
+ * 参数：
+ *   mgr - 共享内存管理器
+ *   p - 指针
+ * 返回值：
+ *   偏移量，如果指针为 NULL 则返回 0
+ */
 static spm_ip_shm_offset_t ptr_to_offset(spm_ip_shm_mgr_t* mgr, const void* p) {
     if (p == NULL) return 0;
     return (spm_ip_shm_offset_t)((uintptr_t)p - (uintptr_t)mgr->base_address);
 }
 
+/* 偏移量转指针函数
+ * 将相对于基地址的偏移量转换为共享内存中的指针
+ * 参数：
+ *   mgr - 共享内存管理器
+ *   off - 偏移量
+ * 返回值：
+ *   指针，如果偏移量为 0 或超出范围则返回 NULL
+ */
 static void* offset_to_ptr(spm_ip_shm_mgr_t* mgr, const spm_ip_shm_offset_t off) {
     if (off == 0) return NULL;
     if (off >= mgr->size) return NULL;
     return (void*)((uintptr_t)mgr->base_address + off);
 }
 
+/* 计算字节校验和函数
+ * 计算指定内存区域的校验和
+ * 参数：
+ *   ptr - 内存区域指针
+ *   len - 内存区域长度
+ * 返回值：
+ *   校验和
+ */
 static uint32_t calculate_checksum_bytes(const void* ptr, size_t len) {
     const uint8_t* p = (const uint8_t*)ptr;
     uint32_t s = 0;
@@ -184,6 +232,14 @@ static uint32_t calculate_checksum_bytes(const void* ptr, size_t len) {
     return s;
 }
 
+/* 名称哈希函数
+ * 使用 FNV-1a 哈希算法计算名称的哈希值
+ * 参数：
+ *   name - 名称字符串
+ *   length - 名称长度
+ * 返回值：
+ *   哈希值
+ */
 static uint32_t spm_ip_hash_name(const char* name, size_t length) {
     uint32_t hash = 2166136261u;
     for (size_t i=0;i<length;i++) {
@@ -193,35 +249,42 @@ static uint32_t spm_ip_hash_name(const char* name, size_t length) {
     return hash;
 }
 
-/* Name normalization support
+/* 名称规范化支持
  *
- * Provide a small helper to convert a user-supplied canonical name into a
- * platform-acceptable name for OS-level named objects (shared memory,
- * semaphores, events, etc.).  The normalization aims to make a single
- * logical name usable on both POSIX and Windows:
+ * 提供一个小型辅助函数，将用户提供的规范名称转换为操作系统级别命名对象
+ *（共享内存、信号量、事件等）可接受的名称。规范化的目标是使单个逻辑名称
+ * 在 POSIX 和 Windows 上都可用：
  *
- * - POSIX: ensure name starts with '/' and does not contain additional '/'
- *          characters (replace with '_').
- * - Windows: avoid '/' characters (replace with '_').
+ * - POSIX：确保名称以 '/' 开头，并且不包含额外的 '/' 字符（替换为 '_'）。
+ * - Windows：避免 '/' 字符（替换为 '_'）。
  *
- * The function is conservative and maps path-like characters to '_' so that
- * names like "my/app:channel" can be used cross-platform.
+ * 该函数是保守的，将类似路径的字符映射为 '_'，以便像 "my/app:channel" 这样的名称
+ * 可以跨平台使用。
  */
-#define SPM_IP_MAX_NAME_LEN 255
+#define SPM_IP_MAX_NAME_LEN 255  /* 最大名称长度 */
 
+/* 名称规范化函数
+ * 将用户提供的名称转换为平台可接受的格式
+ * 参数：
+ *   name - 输入名称
+ *   out - 输出缓冲区
+ *   outlen - 输出缓冲区长度
+ * 返回值：
+ *   成功返回 true，失败返回 false
+ */
 static bool spm_ip_normalize_name(const char* name, char* out, size_t outlen) {
     if (!name || !out || outlen == 0) return false;
     size_t in_len = strlen(name);
     if (in_len == 0) return false;
-    /* Enforce maximum length (leave room for null terminator) */
+    /* 强制最大长度（为空终止符留出空间） */
     if (in_len + 2 > outlen) {
-        /* allow for possible leading '/' on POSIX */
+        /* 为 POSIX 上可能的前导 '/' 留出空间 */
         return false;
     }
 
 #ifdef _WIN32
-    /* Windows: replace '/' and '\\' with '_' and copy as-is otherwise.
-     * Do not add any prefix so caller can opt-in to "Global\" if desired.
+    /* Windows：将 '/' 和 '\\' 替换为 '_'，其他字符原样复制。
+     * 不添加任何前缀，以便调用者可以选择使用 "Global\"。
      */
     size_t j = 0;
     for (size_t i = 0; i < in_len && j + 1 < outlen; ++i) {
@@ -235,17 +298,17 @@ static bool spm_ip_normalize_name(const char* name, char* out, size_t outlen) {
     out[j] = '\0';
     return true;
 #else
-    /* POSIX: name must start with '/' and must not contain additional '/' */
+    /* POSIX：名称必须以 '/' 开头，并且不能包含额外的 '/' */
     size_t j = 0;
     if (name[0] != '/') {
-        /* prepend '/' */
+        /* 添加前导 '/' */
         if (j + 1 >= outlen) return false;
         out[j++] = '/';
     }
     for (size_t i = 0; i < in_len && j + 1 < outlen; ++i) {
         char c = name[i];
         if (c == '/' || c == '\\') {
-            /* replace path separators with '_' to make a single-segment name */
+            /* 将路径分隔符替换为 '_' 以创建单段名称 */
             out[j++] = '_';
         } else {
             out[j++] = c;
@@ -256,33 +319,59 @@ static bool spm_ip_normalize_name(const char* name, char* out, size_t outlen) {
 #endif
 }
 
-/* simple platform specific wait/wake */
+/* 简单的平台特定等待/唤醒函数 */
 #ifndef _WIN32
+/* POSIX 平台特定等待函数
+ * 使用 Linux futex 系统调用实现等待操作
+ * 参数：
+ *   addr - 等待的地址
+ *   val - 等待的值
+ */
 static void platform_specific_wait(volatile uint32_t* addr, uint32_t val) {
     syscall(SYS_futex, addr, FUTEX_WAIT, val, NULL, NULL, 0);
 }
+
+/* POSIX 平台特定唤醒函数
+ * 使用 Linux futex 系统调用实现唤醒操作
+ * 参数：
+ *   addr - 唤醒的地址
+ *   count - 唤醒的等待者数量
+ */
 static void platform_specific_wake(volatile uint32_t* addr, int count) {
     syscall(SYS_futex, addr, FUTEX_WAKE, count, NULL, NULL, 0);
 }
 #else
+/* Windows 平台特定等待函数
+ * 当 WaitOnAddress 在链接时不可用时的回退等待实现。
+ * 这是一个使用睡眠轮询的保守实现，以避免依赖较新的同步导入库。
+ * 参数：
+ *   addr - 等待的地址
+ *   val - 等待的值
+ */
 static void platform_specific_wait(volatile uint32_t* addr, uint32_t val) {
-    /* Fallback wait for Windows when WaitOnAddress is unavailable at link time.
-     * This is a conservative implementation using sleep polling to avoid
-     * depending on newer synchronization import libraries.
-     */
     while (atomic_load((atomic_uint*)addr) == val) {
         Sleep(1);
     }
 }
+
+/* Windows 平台特定唤醒函数
+ * 无操作回退：轮询等待者将观察到更改的值。
+ * 更高效的实现可以为每个桶使用事件对象。
+ * 参数：
+ *   addr - 唤醒的地址
+ *   count - 唤醒的等待者数量
+ */
 static void platform_specific_wake(volatile uint32_t* addr, int count) {
-    /* No-op fallback: polling waiters will observe the changed value.
-     * A more efficient implementation could use event objects per-bucket.
-     */
     (void)addr; (void)count;
 }
 #endif
 
-/* global lock helpers (global_lock is stored in shared memory) */
+/* 全局锁辅助函数（全局锁存储在共享内存中） */
+/* 获取全局锁函数
+ * 使用原子操作获取全局锁，如果锁已被占用则等待
+ * 参数：
+ *   mgr - 共享内存管理器
+ */
 static void acquire_global_lock(spm_ip_shm_mgr_t* mgr) {
     if (!mgr || !mgr->global_lock) return;
     uint32_t expected = 0;
@@ -293,6 +382,12 @@ static void acquire_global_lock(spm_ip_shm_mgr_t* mgr) {
     }
     //fprintf(stderr, "Acuqire global lock %lu %d offset %lu\n", mgr->global_lock , atomic_load((atomic_uint*)mgr->global_lock), ptr_to_offset(mgr, mgr->global_lock));
 }
+
+/* 释放全局锁函数
+ * 使用原子操作释放全局锁，并唤醒一个等待者
+ * 参数：
+ *   mgr - 共享内存管理器
+ */
 static void release_global_lock(spm_ip_shm_mgr_t* mgr) {
     if (!mgr || !mgr->global_lock) return;
     atomic_store((atomic_uint*)mgr->global_lock, 0);
@@ -300,7 +395,14 @@ static void release_global_lock(spm_ip_shm_mgr_t* mgr) {
     //fprintf(stderr, "Releasing global lock %lu %d offset %lu\n", mgr->global_lock , atomic_load((atomic_uint*)mgr->global_lock), ptr_to_offset(mgr, mgr->global_lock));
 }
 
-/* bucket lock helpers: each bucket has a small uint32_t lock field */
+/* 桶锁辅助函数：每个桶都有一个小的 uint32_t 锁字段 */
+/* 获取桶锁函数
+ * 使用原子操作获取桶锁，如果锁已被占用则等待
+ * 如果正在进行重新哈希，则退避并重试
+ * 参数：
+ *   mgr - 共享内存管理器
+ *   b - 哈希桶
+ */
 static void bucket_lock(spm_ip_shm_mgr_t* mgr, struct spm_ip_hash_bucket* b) {
     if (!b) return;
     uint32_t expected = 0;
@@ -308,9 +410,9 @@ static void bucket_lock(spm_ip_shm_mgr_t* mgr, struct spm_ip_hash_bucket* b) {
         expected = 0;
         platform_specific_wait(&b->lock, 1);
     }
-    /* If rehashing is in progress, back off and retry */
+    /* 如果正在进行重新哈希，则退避并重试 */
     if (mgr && (mgr->metadata->reserved & 1ULL)) {
-        /* release and wait briefly */
+        /* 释放锁并短暂等待 */
         atomic_store((atomic_uint*)&b->lock, 0);
         platform_specific_wake(&b->lock, 1);
 #ifdef _WIN32
@@ -319,30 +421,50 @@ static void bucket_lock(spm_ip_shm_mgr_t* mgr, struct spm_ip_hash_bucket* b) {
         struct timespec ts = {0, 1000000};
         nanosleep(&ts, NULL);
 #endif
-        /* retry recursively */
+        /* 递归重试 */
         bucket_lock(mgr, b);
     }
 }
+
+/* 释放桶锁函数
+ * 使用原子操作释放桶锁，并唤醒一个等待者
+ * 参数：
+ *   b - 哈希桶
+ */
 static void bucket_unlock(struct spm_ip_hash_bucket* b) {
     if (!b) return;
     atomic_store((atomic_uint*)&b->lock, 0);
     platform_specific_wake(&b->lock, 1);
 }
 
+/* 获取当前时间函数
+ * 返回自 Unix 纪元以来的毫秒数
+ * 返回值：
+ *   当前时间（毫秒）
+ */
 static uint64_t current_time_ms(void) {
 #ifdef _WIN32
+    /* Windows 实现：使用 FILETIME 获取当前时间 */
     FILETIME ft;
     GetSystemTimeAsFileTime(&ft);
     uint64_t t = (((uint64_t)ft.dwHighDateTime)<<32) | ft.dwLowDateTime;
     return t/10000;
 #else
+    /* POSIX 实现：使用 clock_gettime 获取当前时间 */
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     return (uint64_t)ts.tv_sec*1000 + ts.tv_nsec/1000000;
 #endif
 }
 
-/* metadata utilities */
+/* 元数据工具函数 */
+/* 计算元数据校验和函数
+ * 计算元数据头部的校验和，临时将校验和字段清零
+ * 参数：
+ *   m - 元数据头部指针
+ * 返回值：
+ *   校验和
+ */
 static uint32_t calculate_metadata_checksum(struct spm_ip_metadata_header* m) {
     uint32_t orig = m->checksum;
     m->checksum = 0;
@@ -351,6 +473,13 @@ static uint32_t calculate_metadata_checksum(struct spm_ip_metadata_header* m) {
     return c;
 }
 
+/* 验证元数据函数
+ * 验证元数据头部的有效性，包括魔数、版本号、校验和等
+ * 参数：
+ *   m - 元数据头部指针
+ * 返回值：
+ *   有效返回 true，无效返回 false
+ */
 static bool validate_metadata(struct spm_ip_metadata_header* m) {
     if (m->magic != SPM_IP_MAGIC_NUMBER) return false;
     if (m->version_major > SPM_IP_VERSION_MAJOR) return false;
@@ -362,32 +491,41 @@ static bool validate_metadata(struct spm_ip_metadata_header* m) {
     return true;
 }
 
-/* Sync object registry helpers
- * We store a variable-sized list of entries starting at metadata->sync_obj_offset.
- * Each entry layout:
- *   uint32_t type;
- *   uint32_t name_length;
- *   uint64_t object_offset;
- *   char name[name_length]; // not null-terminated necessarily (we store exact bytes and add '\0')
+/* 同步对象注册表辅助函数
+ * 我们在 metadata->sync_obj_offset 处存储一个可变大小的条目列表。
+ * 每个条目的布局：
+ *   uint32_t type;            // 同步对象类型
+ *   uint32_t name_length;     // 名称长度
+ *   uint64_t object_offset;   // 对象偏移量
+ *   char name[name_length];   // 名称（不一定以空字符结尾，我们存储确切的字节并添加 '\0'）
  *
- * metadata->sync_obj_count holds the number of bytes used in the registry region.
- * metadata->sync_obj_capacity holds the total bytes available for registry.
+ * metadata->sync_obj_count 保存注册表区域中已使用的字节数。
+ * metadata->sync_obj_capacity 保存注册表可用的总字节数。
  */
-#define SPM_IP_SYNC_TYPE_MUTEX     1
-#define SPM_IP_SYNC_TYPE_SEMAPHORE 2
-#define SPM_IP_SYNC_TYPE_COND      3
+#define SPM_IP_SYNC_TYPE_MUTEX     1  /* 互斥量类型 */
+#define SPM_IP_SYNC_TYPE_SEMAPHORE 2  /* 信号量类型 */
+#define SPM_IP_SYNC_TYPE_COND      3  /* 条件变量类型 */
 
 static spm_ip_error_t find_sync_object_by_name(spm_ip_shm_mgr_t* mgr, const char* name, struct spm_ip_sync_object_entry** entry_out, spm_ip_shm_offset_t* entry_off_out);
+/* 注册同步对象函数
+ * 将同步对象注册到同步对象注册表中
+ * 参数：
+ *   mgr - 共享内存管理器
+ *   type - 同步对象类型
+ *   name - 同步对象名称
+ *   object_offset - 同步对象偏移量
+ * 返回值：
+ *   成功返回 SPM_IP_SUCCESS，失败返回 SPM_IP_FAILED
+ */
 static spm_ip_error_t register_sync_object(spm_ip_shm_mgr_t* mgr, uint32_t type, const char* name, spm_ip_shm_offset_t object_offset) {
     if (!mgr || !mgr->metadata || !name) return SPM_IP_FAILED;
     struct spm_ip_metadata_header* m = mgr->metadata;
     uint32_t nl = (uint32_t)strlen(name);
     uint32_t entry_size = (uint32_t)(sizeof(struct spm_ip_sync_object_entry) + nl + 1);
 
-    /* If an entry already exists for this name, update it if the object_offset is zero.
-     * This handles the case where a previous run or creator inserted a placeholder
-     * entry with object_offset == 0; in that case update the entry so finders in
-     * other processes can see the actual object offset.
+    /* 如果此名称的条目已存在，并且 object_offset 为零，则更新它。
+     * 这处理了先前运行或创建者插入了一个 object_offset == 0 的占位符条目的情况；
+     * 在这种情况下，更新条目以便其他进程中的查找者可以看到实际的对象偏移量。
      */
     struct spm_ip_sync_object_entry* existing = NULL;
     spm_ip_shm_offset_t existing_off = 0;
@@ -400,13 +538,13 @@ static spm_ip_error_t register_sync_object(spm_ip_shm_mgr_t* mgr, uint32_t type,
                         name, (unsigned long long)object_offset, (unsigned long long)existing_off);
                 return SPM_IP_SUCCESS;
             } else {
-                /* Entry already present with non-zero object_offset; nothing to do. */
+                /* 条目已存在且具有非零 object_offset；无需操作。 */
                 fprintf(stderr, "register_sync_object: entry already exists for name='%s' object_offset=%llu (no-op)\n",
                         name, (unsigned long long)existing->object_offset);
                 return SPM_IP_FAILED;
             }
         } else {
-            /* Name exists but different type: treat as failure to avoid collision */
+            /* 名称存在但类型不同：视为失败以避免冲突 */
             fprintf(stderr, "register_sync_object: name collision for '%s' existing_type=%u requested_type=%u\n",
                     name, (unsigned)existing->type, (unsigned)type);
             return SPM_IP_FAILED;
@@ -426,12 +564,22 @@ static spm_ip_error_t register_sync_object(spm_ip_shm_mgr_t* mgr, uint32_t type,
     nbuf[nl] = '\0';
     m->sync_obj_count += entry_size;
     m->checksum = calculate_metadata_checksum(m);
-    /* Debug: log registry insert for easier diagnosis in multi-process tests */
+    /* 调试：记录注册表插入以便在多进程测试中更容易诊断 */
     fprintf(stderr, "register_sync_object: type=%u name='%s' object_offset=%llu sync_obj_count=%u\n",
             (unsigned)type, name, (unsigned long long)e->object_offset, (unsigned)m->sync_obj_count);
     return SPM_IP_SUCCESS;
 }
 
+/* 按名称查找同步对象函数
+ * 在同步对象注册表中按名称查找同步对象
+ * 参数：
+ *   mgr - 共享内存管理器
+ *   name - 要查找的同步对象名称
+ *   entry_out - 输出参数，找到的条目指针
+ *   entry_off_out - 输出参数，找到的条目偏移量（可为 NULL）
+ * 返回值：
+ *   成功返回 SPM_IP_SUCCESS，失败返回 SPM_IP_FAILED
+ */
 static spm_ip_error_t find_sync_object_by_name(spm_ip_shm_mgr_t* mgr, const char* name, struct spm_ip_sync_object_entry** entry_out, spm_ip_shm_offset_t* entry_off_out) {
     if (!mgr || !mgr->metadata || !name || !entry_out) return SPM_IP_FAILED;
     struct spm_ip_metadata_header* m = mgr->metadata;
@@ -439,7 +587,7 @@ static spm_ip_error_t find_sync_object_by_name(spm_ip_shm_mgr_t* mgr, const char
     uint32_t used = m->sync_obj_count;
     uint32_t pos = 0;
 
-    /* Debug: print registry summary for diagnosis */
+    /* 调试：打印注册表摘要以便诊断 */
     fprintf(stderr, "find_sync_object_by_name: name='%s' sync_obj_offset=%llu sync_obj_count=%u sync_obj_capacity=%u\n",
             name, (unsigned long long)m->sync_obj_offset, (unsigned)m->sync_obj_count, (unsigned)m->sync_obj_capacity);
 
@@ -470,7 +618,12 @@ static spm_ip_error_t find_sync_object_by_name(spm_ip_shm_mgr_t* mgr, const char
 /* Forward declarations for functions used before their definitions */
 static void spm_ip_recover_crashed_locks(spm_ip_shm_mgr_t* mgr);
 
-/* allocate and initialize metadata */
+/* 分配和初始化元数据函数
+ * 初始化共享内存的元数据头部
+ * 参数：
+ *   m - 元数据头部指针
+ *   total_size - 共享内存总大小
+ */
 static void initialize_metadata(struct spm_ip_metadata_header* m, size_t total_size) {
     memset(m,0,sizeof(*m));
     m->magic = SPM_IP_MAGIC_NUMBER;
@@ -485,44 +638,42 @@ static void initialize_metadata(struct spm_ip_metadata_header* m, size_t total_s
     m->alloc_count = 0;
     m->free_list_head = m->data_offset;
 
-    /* Reserve region between header and data area for name-index buckets and sync directory.
-     * This avoids using allocator for bucket arrays and makes rehashing simpler.
+    /* 在头部和数据区域之间为名称索引桶和同步目录保留区域。
+     * 这避免了为桶数组使用分配器，并使重新哈希更简单。
      *
-     * Place a small global_lock immediately after the metadata header (created by
-     * the manager). To avoid overlapping the global_lock with the name-index bucket
-     * array we start the name_index region after the global_lock (4 bytes).
+     * 在元数据头部之后（由管理器创建）立即放置一个小的全局锁。
+     * 为了避免全局锁与名称索引桶数组重叠，我们在全局锁（4 字节）之后开始名称索引区域。
      */
     m->name_index_offset = sizeof(*m) + (uint32_t)sizeof(uint32_t);
 
-    /* Reserve the region between the header and data area for two purposes:
-     *  - name index bucket array (used for named allocations lookup)
-     *  - sync object registry (used for named mutex/semaphore/condition registration)
+    /* 在头部和数据区域之间保留区域用于两个目的：
+     *  - 名称索引桶数组（用于命名分配查找）
+     *  - 同步对象注册表（用于命名互斥量/信号量/条件变量注册）
      *
-     * Previously the code consumed the entire reserved region for name index which
-     * left zero capacity for the sync registry. Allocate a small portion for the
-     * sync registry (preferred 512 bytes) when possible, otherwise split the region.
+     * 以前代码将整个保留区域用于名称索引，这导致同步注册表的容量为零。
+     * 在可能的情况下，为同步注册表分配一小部分（首选 512 字节），否则分割区域。
      */
     uint32_t reserved_region = 0;
     if (m->data_offset > m->name_index_offset) reserved_region = (uint32_t)(m->data_offset - m->name_index_offset);
     else reserved_region = 0;
 
-    const uint32_t preferred_sync_capacity = 512; /* bytes reserved for sync registry if available */
+    const uint32_t preferred_sync_capacity = 512; /* 如果可用，为同步注册表保留的字节数 */
 
     if (reserved_region > preferred_sync_capacity + (uint32_t)sizeof(struct spm_ip_hash_bucket)) {
-        /* leave preferred_sync_capacity for sync registry, use rest for name index */
+        /* 为同步注册表保留 preferred_sync_capacity，其余用于名称索引 */
         m->sync_obj_capacity = preferred_sync_capacity;
         m->name_index_size = reserved_region - m->sync_obj_capacity;
     } else if (reserved_region >= 16) {
-        /* not enough for preferred, reserve 1/8 of region for sync registry */
+        /* 不足以满足首选，为同步注册表保留区域的 1/8 */
         m->sync_obj_capacity = reserved_region / 8;
         m->name_index_size = reserved_region - m->sync_obj_capacity;
     } else {
-        /* very small reserved region: use all for name index and leave sync capacity = 0 */
+        /* 非常小的保留区域：全部用于名称索引，同步容量设为 0 */
         m->sync_obj_capacity = 0;
         m->name_index_size = reserved_region;
     }
 
-    /* choose bucket count based on the name_index_size */
+    /* 根据 name_index_size 选择桶数量 */
     {
         uint32_t max_buckets = (uint32_t)(m->name_index_size / sizeof(struct spm_ip_hash_bucket));
         if (max_buckets < 1) max_buckets = 1;
@@ -530,7 +681,7 @@ static void initialize_metadata(struct spm_ip_metadata_header* m, size_t total_s
     }
 
     m->name_index_count = 0;
-    /* zero the reserved bucket area (only the name_index portion) */
+    /* 将保留的桶区域清零（仅名称索引部分） */
     uint8_t* base = (uint8_t*)m;
     if (m->name_index_size > 0) {
         memset(base + m->name_index_offset, 0, m->name_index_size);
@@ -538,12 +689,12 @@ static void initialize_metadata(struct spm_ip_metadata_header* m, size_t total_s
 
     m->name_index_capacity = m->name_index_size;
 
-    /* sync object registry starts immediately after the name-index reserved area */
+    /* 同步对象注册表在名称索引保留区域之后立即开始 */
     m->sync_obj_offset = m->name_index_offset + m->name_index_size;
-    /* sync_obj_count will record bytes used within the sync registry region */
+    /* sync_obj_count 将记录同步注册表区域中使用的字节数 */
     m->sync_obj_count = 0;
 
-    /* ensure sync_obj_capacity does not exceed the available bytes before data_offset */
+    /* 确保 sync_obj_capacity 不超过 data_offset 之前的可用字节数 */
     if (m->sync_obj_capacity > 0) {
         size_t avail = 0;
         if (m->data_offset > m->sync_obj_offset) avail = m->data_offset - m->sync_obj_offset;
@@ -558,14 +709,22 @@ static void initialize_metadata(struct spm_ip_metadata_header* m, size_t total_s
     m->checksum = calculate_metadata_checksum(m);
 }
 
-/* simple allocator: one-pass first-fit using boundary tags */
+/* 简单分配器：使用边界标记的一遍首次适应算法 */
+/* 查找空闲块函数
+ * 在共享内存中查找满足大小要求的空闲块
+ * 参数：
+ *   mgr - 共享内存管理器
+ *   actual_size - 实际需要的块大小（包括头部和尾部）
+ * 返回值：
+ *   找到的空闲块头部指针，未找到返回 NULL
+ */
 static struct spm_ip_block_header* find_free_block(spm_ip_shm_mgr_t* mgr, size_t actual_size) {
     uintptr_t p = (uintptr_t)mgr->base_address + mgr->metadata->data_offset;
     uintptr_t end = (uintptr_t)mgr->base_address + mgr->size;
     while (p + sizeof(struct spm_ip_block_header) + sizeof(struct spm_ip_block_footer) <= end) {
         struct spm_ip_block_header* hdr = (void*)p;
         if (hdr->size == 0) {
-            /* uninitialized region: create a single free block spanning rest */
+            /* 未初始化的区域：创建一个跨越剩余区域的单个空闲块 */
             size_t remaining = end - p;
             if (remaining < SPM_IP_MIN_BLOCK_SIZE) return NULL;
             hdr->size = remaining;
@@ -586,6 +745,13 @@ static struct spm_ip_block_header* find_free_block(spm_ip_shm_mgr_t* mgr, size_t
     return NULL;
 }
 
+/* 按需分割块函数
+ * 如果块足够大，则将其分割为两个块
+ * 参数：
+ *   mgr - 共享内存管理器
+ *   hdr - 要分割的块头部
+ *   want - 需要的大小
+ */
 static void split_block_if_needed(spm_ip_shm_mgr_t* mgr, struct spm_ip_block_header* hdr, size_t want) {
     if (hdr->size >= want + SPM_IP_MIN_BLOCK_SIZE) {
         uintptr_t base = (uintptr_t)hdr;
@@ -594,7 +760,7 @@ static void split_block_if_needed(spm_ip_shm_mgr_t* mgr, struct spm_ip_block_hea
         hdr->checksum = calculate_checksum_bytes(hdr, sizeof(*hdr));
         struct spm_ip_block_footer* f = (void*)(base + hdr->size - sizeof(*f));
         f->size = hdr->size; f->flags = hdr->flags; f->checksum = calculate_checksum_bytes(f, sizeof(*f));
-        /* new free block */
+        /* 新的空闲块 */
         struct spm_ip_block_header* newb = (void*)(base + hdr->size);
         newb->size = remaining;
         newb->flags = 0;
@@ -623,10 +789,26 @@ SPM_IP_API spm_ip_error_t spm_ip_create_shm(spm_ip_shm_mgr_t** shm_mgr, const ch
     char norm_name[SPM_IP_MAX_NAME_LEN+1];
     if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
     int fd = shm_open(norm_name, O_CREAT | O_RDWR | O_EXCL, 0666);
-    if (fd == -1) return SPM_IP_FAILED;
-    if (ftruncate(fd, aligned) == -1) { close(fd); shm_unlink(norm_name); return SPM_IP_FAILED; }
+    if (fd == -1) {
+        int err = errno;
+        fprintf(stderr, "spm_ip_create_shm: shm_open('%s') failed errno=%d:%s\n", norm_name, err, strerror(err));
+        return SPM_IP_FAILED;
+    }
+    if (ftruncate(fd, aligned) == -1) {
+        int err = errno;
+        fprintf(stderr, "spm_ip_create_shm: ftruncate(fd=%d, size=%zu) failed errno=%d:%s\n", fd, aligned, err, strerror(err));
+        close(fd);
+        shm_unlink(norm_name);
+        return SPM_IP_FAILED;
+    }
     void* ptr = mmap(NULL, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (ptr == MAP_FAILED) { close(fd); shm_unlink(norm_name); return SPM_IP_FAILED; }
+    if (ptr == MAP_FAILED) {
+        int err = errno;
+        fprintf(stderr, "spm_ip_create_shm: mmap failed errno=%d:%s\n", err, strerror(err));
+        close(fd);
+        shm_unlink(norm_name);
+        return SPM_IP_FAILED;
+    }
 #endif
     struct spm_ip_metadata_header* metadata = (struct spm_ip_metadata_header*)ptr;
     initialize_metadata(metadata, aligned);
@@ -814,14 +996,22 @@ SPM_IP_API spm_ip_error_t spm_ip_shm_deallocate(spm_ip_shm_mgr_t* shm_mgr, void*
     return SPM_IP_SUCCESS;
 }
 
-/* name index helpers: simplistic implementation within metadata area */
+/* 名称索引辅助函数：元数据区域内的简单实现 */
+/* 获取哈希桶函数
+ * 根据索引获取对应的哈希桶
+ * 参数：
+ *   mgr - 共享内存管理器
+ *   idx - 桶索引
+ * 返回值：
+ *   哈希桶指针，如果索引无效则返回 NULL
+ */
 static struct spm_ip_hash_bucket* get_bucket(spm_ip_shm_mgr_t* mgr, uint32_t idx) {
     if (!mgr || !mgr->metadata) return NULL;
     if (mgr->metadata->name_bucket_count == 0) return NULL;
-    /* compute how many buckets actually fit into the reserved name_index_size */
+    /* 计算实际上可以放入保留的 name_index_size 中的桶数量 */
     uint32_t max_buckets = (uint32_t)(mgr->metadata->name_index_size / sizeof(struct spm_ip_hash_bucket));
     if (max_buckets == 0) return NULL;
-    if (idx >= max_buckets) return NULL; /* defensive: index out of physical range */
+    if (idx >= max_buckets) return NULL; /* 防御性：索引超出物理范围 */
     uintptr_t base = (uintptr_t)mgr->base_address + mgr->metadata->name_index_offset;
     struct spm_ip_hash_bucket* buckets = (void*)base;
     return &buckets[idx];
@@ -1096,6 +1286,11 @@ SPM_IP_API spm_ip_error_t spm_ip_named_mutex_find(spm_ip_shm_mgr_t* shm_mgr, con
     return SPM_IP_FAILED;
 }
 
+/* 获取当前进程ID函数
+ * 返回当前进程的ID，转换为32位无符号整数
+ * 返回值：
+ *   当前进程ID
+ */
 static uint32_t get_current_pid_u32(void) {
 #ifdef _WIN32
     return (uint32_t)GetCurrentProcessId();
@@ -1104,7 +1299,13 @@ static uint32_t get_current_pid_u32(void) {
 #endif
 }
 
-/* Check whether a process with given PID is still running (best-effort). */
+/* 检查进程是否运行函数
+ * 检查具有给定PID的进程是否仍在运行（尽力而为）
+ * 参数：
+ *   pid - 要检查的进程ID
+ * 返回值：
+ *   进程在运行返回 true，否则返回 false
+ */
 static bool is_process_running(uint32_t pid) {
 #ifdef _WIN32
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -1120,9 +1321,11 @@ static bool is_process_running(uint32_t pid) {
 #endif
 }
 
-/* Best-effort: scan for mutex objects in data area and release locks held by dead processes.
- * This is a heuristic and may not find all synchronization objects; it's intended as an
- * emergency recovery step during open_shm().
+/* 恢复崩溃锁函数
+ * 尽力而为：扫描数据区域中的互斥量对象，并释放由已崩溃进程持有的锁。
+ * 这是一种启发式方法，可能找不到所有同步对象；它旨在作为 open_shm() 期间的紧急恢复步骤。
+ * 参数：
+ *   mgr - 共享内存管理器
  */
 static void spm_ip_recover_crashed_locks(spm_ip_shm_mgr_t* mgr) {
     if (!mgr || !mgr->metadata) return;
@@ -1139,7 +1342,7 @@ static void spm_ip_recover_crashed_locks(spm_ip_shm_mgr_t* mgr) {
             if (mut) {
                 uint32_t owner = atomic_load((atomic_uint*)&mut->owner_pid);
                 if (owner != 0 && !is_process_running(owner)) {
-                    /* clear lock state */
+                    /* 清除锁状态 */
                     atomic_store((atomic_uint*)&mut->lock, 0);
                     mut->owner_pid = 0;
                     mut->lock_count = 0;
@@ -1201,21 +1404,20 @@ SPM_IP_API spm_ip_error_t spm_ip_mutex_unlock(spm_ip_mutex_t* mutex) {
     return SPM_IP_SUCCESS;
 }
 
-/* Semaphore and condition: support two backends on POSIX:
- *  - inline sem_t stored in shared memory (sem_init with pshared=1)
- *  - OS-named semaphore via sem_open -> sem_t*
+/* 信号量和条件变量：在 POSIX 上支持两种后端：
+ *  - 存储在共享内存中的内联 sem_t（使用 sem_init 并设置 pshared=1）
+ *  - 通过 sem_open 的操作系统命名信号量 -> sem_t*
  *
- * The struct stores a pointer for sem_open backend (sem_ptr != NULL) and an
- * inline sem object for the shared-memory backend (sem_ptr == NULL).
+ * 该结构体为 sem_open 后端存储一个指针（sem_ptr != NULL），并为共享内存后端存储一个内联 sem 对象（sem_ptr == NULL）。
  */
 struct spm_ip_semaphore {
 #ifdef _WIN32
-    HANDLE handle;
+    HANDLE handle;        /* Windows 信号量句柄 */
 #else
-    sem_t* sem_ptr;   /* non-NULL when using sem_open-backed semaphore */
-    sem_t  sem_inline;/* inline semaphore (used when sem_ptr == NULL) */
+    sem_t* sem_ptr;      /* 使用 sem_open 支持的信号量时非 NULL */
+    sem_t  sem_inline;   /* 内联信号量（当 sem_ptr == NULL 时使用） */
 #endif
-    uint64_t name_offset;
+    uint64_t name_offset; /* 名称偏移量 */
 };
 
 SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_create(spm_ip_shm_mgr_t* shm_mgr, const char* name, spm_ip_semaphore_t** semaphore, int init_val) {
@@ -1409,15 +1611,15 @@ SPM_IP_API spm_ip_error_t spm_ip_semaphore_try_wait(spm_ip_semaphore_t* semaphor
 #endif
 }
 
-/* Condition: simplified using OS primitive (POSIX pthread_cond in shared memory or Windows event) */
+/* 条件变量：使用操作系统原语简化（POSIX 共享内存中的 pthread_cond 或 Windows 事件） */
 struct spm_ip_condition {
 #ifdef _WIN32
-    HANDLE handle;
+    HANDLE handle;                   /* Windows 事件句柄 */
 #else
-    pthread_cond_t cond;
-    pthread_mutex_t mutex; /* internal mutex used with pthread_cond_wait */
+    pthread_cond_t cond;             /* POSIX 条件变量 */
+    pthread_mutex_t mutex;           /* 与 pthread_cond_wait 一起使用的内部互斥量 */
 #endif
-    uint64_t name_offset;
+    uint64_t name_offset;            /* 名称偏移量 */
 };
 
 SPM_IP_API spm_ip_error_t spm_ip_named_condition_create(spm_ip_shm_mgr_t* shm_mgr, const char* name, spm_ip_condition_t** condition) {
@@ -1431,16 +1633,74 @@ SPM_IP_API spm_ip_error_t spm_ip_named_condition_create(spm_ip_shm_mgr_t* shm_mg
     register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_COND, name, 0);
     *condition = (spm_ip_condition_t*)c; return SPM_IP_SUCCESS;
 #else
-    struct spm_ip_condition* c = malloc(sizeof(*c));
-    if (!c) return SPM_IP_FAILED;
-    pthread_condattr_t cattr; pthread_condattr_init(&cattr); pthread_condattr_setpshared(&cattr, PTHREAD_PROCESS_SHARED);
-    if (pthread_cond_init(&c->cond, &cattr) != 0) { free(c); return SPM_IP_FAILED; }
-    /* initialize internal mutex for condition variable */
-    pthread_mutexattr_t mattr; pthread_mutexattr_init(&mattr); pthread_mutexattr_setpshared(&mattr, PTHREAD_PROCESS_SHARED);
-    if (pthread_mutex_init(&c->mutex, &mattr) != 0) { pthread_cond_destroy(&c->cond); free(c); return SPM_IP_FAILED; }
-    c->name_offset=0;
-    register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_COND, name, 0);
-    *condition = (spm_ip_condition_t*)c; return SPM_IP_SUCCESS;
+    /* POSIX: allocate condition object in shared memory so it can be discovered by other processes.
+     * This mirrors the semaphore inline-backend approach: allocate an inline condition in shared memory,
+     * initialize pthread cond/mutex with PTHREAD_PROCESS_SHARED, register it and handle races.
+     */
+    size_t n = strlen(name);
+    size_t sz = sizeof(struct spm_ip_condition) + n + 1;
+    void* mem;
+    if (spm_ip_shm_allocate(shm_mgr, sz, &mem) != SPM_IP_SUCCESS) {
+        return SPM_IP_FAILED;
+    }
+    struct spm_ip_condition* c = (struct spm_ip_condition*)mem;
+    /* initialize cond attr */
+    pthread_condattr_t cattr;
+    if (pthread_condattr_init(&cattr) != 0) { spm_ip_shm_deallocate(shm_mgr, mem); return SPM_IP_FAILED; }
+    if (pthread_condattr_setpshared(&cattr, PTHREAD_PROCESS_SHARED) != 0) {
+        pthread_condattr_destroy(&cattr);
+        spm_ip_shm_deallocate(shm_mgr, mem);
+        return SPM_IP_FAILED;
+    }
+    if (pthread_cond_init(&c->cond, &cattr) != 0) {
+        pthread_condattr_destroy(&cattr);
+        spm_ip_shm_deallocate(shm_mgr, mem);
+        return SPM_IP_FAILED;
+    }
+    pthread_condattr_destroy(&cattr);
+
+    /* initialize internal mutex for condition variable with PTHREAD_PROCESS_SHARED */
+    pthread_mutexattr_t mattr;
+    if (pthread_mutexattr_init(&mattr) != 0) { pthread_cond_destroy(&c->cond); spm_ip_shm_deallocate(shm_mgr, mem); return SPM_IP_FAILED; }
+    if (pthread_mutexattr_setpshared(&mattr, PTHREAD_PROCESS_SHARED) != 0) { pthread_mutexattr_destroy(&mattr); pthread_cond_destroy(&c->cond); spm_ip_shm_deallocate(shm_mgr, mem); return SPM_IP_FAILED; }
+    if (pthread_mutex_init(&c->mutex, &mattr) != 0) { pthread_mutexattr_destroy(&mattr); pthread_cond_destroy(&c->cond); spm_ip_shm_deallocate(shm_mgr, mem); return SPM_IP_FAILED; }
+    pthread_mutexattr_destroy(&mattr);
+
+    /* store name and offset */
+    char* sname = (char*)(c + 1);
+    memcpy(sname, name, n + 1);
+    c->name_offset = ptr_to_offset(shm_mgr, c);
+
+    /* Attempt to register into the sync-object registry. If registration fails
+     * because an existing entry with a non-zero object_offset is present (race),
+     * prefer the existing registered object and clean up the one just created.
+     */
+    if (register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_COND, name, 0) != SPM_IP_SUCCESS) {
+        struct spm_ip_sync_object_entry* e = NULL;
+        if (find_sync_object_by_name(shm_mgr, name, &e, NULL) == SPM_IP_SUCCESS && e->type == SPM_IP_SYNC_TYPE_COND && e->object_offset != 0) {
+            void* p = offset_to_ptr(shm_mgr, (spm_ip_shm_offset_t)e->object_offset);
+            if (p) {
+                /* cleanup newly created condition and return existing one */
+                pthread_mutex_destroy(&c->mutex);
+                pthread_cond_destroy(&c->cond);
+                spm_ip_shm_deallocate(shm_mgr, mem);
+                fprintf(stderr, "named_condition_create: race detected, using existing registry entry at offset=%llu -> %p\n",
+                        (unsigned long long)e->object_offset, p);
+                *condition = (spm_ip_condition_t*)p;
+                return SPM_IP_SUCCESS;
+            }
+        }
+        /* Registration failed and no usable existing entry found: cleanup and fail */
+        pthread_mutex_destroy(&c->mutex);
+        pthread_cond_destroy(&c->cond);
+        spm_ip_shm_deallocate(shm_mgr, mem);
+        return SPM_IP_FAILED;
+    }
+
+    fprintf(stderr, "named_condition_create: name='%s' object_offset=%llu mem_ptr=%p (inline)\n",
+            name, (unsigned long long)c->name_offset, (void*)c);
+    *condition = (spm_ip_condition_t*)c;
+    return SPM_IP_SUCCESS;
 #endif
 }
 
@@ -1460,14 +1720,19 @@ SPM_IP_API spm_ip_error_t spm_ip_named_condition_find(spm_ip_shm_mgr_t* shm_mgr,
                 *condition = (spm_ip_condition_t*)c; return SPM_IP_SUCCESS;
             }
 #else
-            /* POSIX condition objects in our implementation are not globally discoverable
-             * via name unless we stored their offsets; the registry contains entries for named
-             * conditions but object_offset is 0 for POSIX in this implementation.
-             * Fall back to failure so callers create/find using shared registry patterns.
+            /* POSIX: this implementation does not support discovering named condition
+             * objects via the registry (pthread_cond in shared memory is not globally
+             * discoverable in a portable way). Always treat named condition find as
+             * unsupported on POSIX so callers will not rely on discovery across
+             * processes. Keep registry logging for diagnostics.
              */
+            fprintf(stderr, "named_condition_find: POSIX discovery unsupported for '%s' (registry object_offset=%llu)\n",
+                    name, (unsigned long long)e->object_offset);
             return SPM_IP_FAILED;
 #endif
         }
+    } else {
+        fprintf(stderr, "named_condition_find: registry miss for name='%s'\n", name);
     }
     return SPM_IP_FAILED;
 }

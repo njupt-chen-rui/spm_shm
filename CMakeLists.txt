@@ -188,6 +188,13 @@ if(BUILD_TESTS)
         target_link_libraries(spm_ip_semaphore_crossproc_test spm_xp_shm_static)
         add_test(NAME SpmIpShmSemaphoreCrossProcTest COMMAND $<TARGET_FILE:spm_ip_semaphore_crossproc_test>)
     endif()
+    
+    # Add condition variable cross-process tests (POSIX)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_condvar_crossproc.c")
+        add_executable(spm_ip_condvar_crossproc_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_condvar_crossproc.c)
+        target_link_libraries(spm_ip_condvar_crossproc_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmCondVarCrossProcTest COMMAND $<TARGET_FILE:spm_ip_condvar_crossproc_test>)
+    endif()
 
     # Add producer-consumer test only if both example targets were created.
     if(TARGET spm_ip_producer AND TARGET spm_ip_consumer)

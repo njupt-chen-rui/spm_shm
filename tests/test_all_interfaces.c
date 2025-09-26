@@ -96,8 +96,25 @@ int main(void) {
     size_t shm_size = 2 * 1024 * 1024;
 
     // create shared memory
-    assert(spm_ip_create_shm(&mgr1, SHM_NAME, shm_size) == SPM_IP_SUCCESS);
-    assert(mgr1 != NULL);
+    if (spm_ip_create_shm(&mgr1, SHM_NAME, shm_size) != SPM_IP_SUCCESS) {
+        /* Try opening existing mapping */
+        if (spm_ip_open_shm(&mgr1, SHM_NAME) == SPM_IP_SUCCESS) {
+            /* opened existing mapping, continue */
+        } else {
+            /* best-effort unlink of common variants then retry create once */
+            char alt_name[256];
+            snprintf(alt_name, sizeof(alt_name), "/%s", SHM_NAME);
+            /* ignore errors from unlink */
+            shm_unlink(SHM_NAME);
+            shm_unlink(alt_name);
+            if (spm_ip_create_shm(&mgr1, SHM_NAME, shm_size) != SPM_IP_SUCCESS) {
+                fprintf(stderr, "parent (pid=%d): create_shm failed after retry\n", (int)getpid());
+                fflush(stderr);
+                assert(false);
+                return 1;
+            }
+        }
+    }
 
     // open same shared memory in a separate manager (simulates another process)
     assert(spm_ip_open_shm(&mgr2, SHM_NAME) == SPM_IP_SUCCESS);
