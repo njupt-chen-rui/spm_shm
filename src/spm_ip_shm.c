@@ -1675,7 +1675,7 @@ SPM_IP_API spm_ip_error_t spm_ip_named_condition_create(spm_ip_shm_mgr_t* shm_mg
      * because an existing entry with a non-zero object_offset is present (race),
      * prefer the existing registered object and clean up the one just created.
      */
-    if (register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_COND, name, 0) != SPM_IP_SUCCESS) {
+    if (register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_COND, name, c->name_offset) != SPM_IP_SUCCESS) {
         struct spm_ip_sync_object_entry* e = NULL;
         if (find_sync_object_by_name(shm_mgr, name, &e, NULL) == SPM_IP_SUCCESS && e->type == SPM_IP_SYNC_TYPE_COND && e->object_offset != 0) {
             void* p = offset_to_ptr(shm_mgr, (spm_ip_shm_offset_t)e->object_offset);
@@ -1720,15 +1720,27 @@ SPM_IP_API spm_ip_error_t spm_ip_named_condition_find(spm_ip_shm_mgr_t* shm_mgr,
                 *condition = (spm_ip_condition_t*)c; return SPM_IP_SUCCESS;
             }
 #else
-            /* POSIX: this implementation does not support discovering named condition
-             * objects via the registry (pthread_cond in shared memory is not globally
-             * discoverable in a portable way). Always treat named condition find as
-             * unsupported on POSIX so callers will not rely on discovery across
-             * processes. Keep registry logging for diagnostics.
+            /* POSIX: if the registry contains a non-zero object_offset, return the
+             * pointer to the inline condition object stored in shared memory.
+             * This allows discovery when the creator registered the inline object.
              */
-            fprintf(stderr, "named_condition_find: POSIX discovery unsupported for '%s' (registry object_offset=%llu)\n",
-                    name, (unsigned long long)e->object_offset);
-            return SPM_IP_FAILED;
+            if (e->object_offset != 0) {
+                void* p = offset_to_ptr(shm_mgr, (spm_ip_shm_offset_t)e->object_offset);
+                if (!p) {
+                    fprintf(stderr, "named_condition_find: offset_to_ptr returned NULL for offset=%llu\n",
+                            (unsigned long long)e->object_offset);
+                    return SPM_IP_FAILED;
+                }
+                struct spm_ip_condition* c = (struct spm_ip_condition*)p;
+                fprintf(stderr, "named_condition_find: returning inline condition at %p (name_offset=%llu)\n",
+                        p, (unsigned long long)e->object_offset);
+                *condition = (spm_ip_condition_t*)p;
+                return SPM_IP_SUCCESS;
+            } else {
+                /* No inline object registered; POSIX fallback for condition discovery is not supported */
+                fprintf(stderr, "named_condition_find: registry entry for '%s' has object_offset==0, POSIX fallback unsupported\n", name);
+                return SPM_IP_FAILED;
+            }
 #endif
         }
     } else {

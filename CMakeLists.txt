@@ -196,6 +196,13 @@ if(BUILD_TESTS)
         add_test(NAME SpmIpShmCondVarCrossProcTest COMMAND $<TARGET_FILE:spm_ip_condvar_crossproc_test>)
     endif()
 
+    # Add named condition variable access cross-process test
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_condvar_access.c")
+        add_executable(spm_ip_named_condvar_access_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_condvar_access.c)
+        target_link_libraries(spm_ip_named_condvar_access_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmNamedCondVarAccessTest COMMAND $<TARGET_FILE:spm_ip_named_condvar_access_test>)
+    endif()
+
     # Add producer-consumer test only if both example targets were created.
     if(TARGET spm_ip_producer AND TARGET spm_ip_consumer)
         # Use platform-specific invocation to avoid using shell background (&) which breaks on Windows/multi-config.
