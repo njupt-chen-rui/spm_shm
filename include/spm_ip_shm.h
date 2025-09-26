@@ -176,6 +176,17 @@ SPM_IP_API size_t spm_ip_get_metadata_size(void);
  *   成功返回 SPM_IP_SUCCESS，失败返回 SPM_IP_FAILED
  */
 SPM_IP_API spm_ip_error_t spm_ip_named_mutex_create(spm_ip_shm_mgr_t* shm_mgr, const char* name, spm_ip_mutex_t** mutex);
+/* 销毁命名互斥量
+ * 说明：
+ *   - 如果互斥量为内联存储在共享内存中（创建者使用内联后端），
+ *     本函数将尽力销毁其内部状态并释放该内存（调用 spm_ip_shm_deallocate）。
+ *   - 如果互斥量为操作系统命名对象（注册表中 object_offset == 0），
+ *     在支持的平台上会尝试关闭/解除命名对象（best-effort），并从同步注册表中移除该条目。
+ *   - 调用方必须保证没有其他线程或进程仍在使用该互斥量，否则销毁可能会失败。
+ * 返回值：
+ *   成功返回 SPM_IP_SUCCESS，失败返回 SPM_IP_FAILED
+ */
+SPM_IP_API spm_ip_error_t spm_ip_named_mutex_destroy(spm_ip_shm_mgr_t* shm_mgr, const char* name);
 
 /* 查找命名互斥量
  * 参数：
@@ -214,6 +225,17 @@ SPM_IP_API spm_ip_error_t spm_ip_mutex_unlock(spm_ip_mutex_t* mutex);
  *   成功返回 SPM_IP_SUCCESS，失败返回 SPM_IP_FAILED
  */
 SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_create(spm_ip_shm_mgr_t* shm_mgr, const char* name, spm_ip_semaphore_t** semaphore, int init_val);
+/* 销毁命名信号量
+ * 说明：
+ *   - 如果信号量为内联存储在共享内存中（spm_ip_semaphore->sem_ptr == NULL），
+ *     将调用 sem_destroy 并释放共享内存。
+ *   - 如果信号量为操作系统命名信号量（注册表中 object_offset == 0），
+ *     在 POSIX 平台上会尝试 sem_unlink；在 Windows 上会尝试打开并关闭相应句柄（best-effort）。
+ *   - 本函数会从同步注册表中移除该名称的条目（在全局锁保护下更新元数据校验和）。
+ * 返回值：
+ *   成功返回 SPM_IP_SUCCESS，失败返回 SPM_IP_FAILED
+ */
+SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_destroy(spm_ip_shm_mgr_t* shm_mgr, const char* name);
 
 /* 查找命名信号量
  * 参数：
@@ -260,6 +282,16 @@ SPM_IP_API spm_ip_error_t spm_ip_semaphore_try_wait(spm_ip_semaphore_t* semaphor
  *   成功返回 SPM_IP_SUCCESS，失败返回 SPM_IP_FAILED
  */
 SPM_IP_API spm_ip_error_t spm_ip_named_condition_create(spm_ip_shm_mgr_t* shm_mgr, const char* name, spm_ip_condition_t** condition);
+/* 销毁命名条件变量/事件
+ * 说明：
+ *   - 如果条件变量为内联存储在共享内存中，将销毁 pthread_cond/pthread_mutex（或相应平台资源）
+ *     并释放该对象占用的共享内存。
+ *   - 如果为操作系统命名的事件/条件（注册表中 object_offset == 0），在支持的平台上会尝试关闭/解除命名对象（best-effort）。
+ *   - 调用后注册表中对应名称将被移除（或标记为无效）。
+ * 返回值：
+ *   成功返回 SPM_IP_SUCCESS，失败返回 SPM_IP_FAILED
+ */
+SPM_IP_API spm_ip_error_t spm_ip_named_condition_destroy(spm_ip_shm_mgr_t* shm_mgr, const char* name);
 
 /* 查找命名条件变量
  * 参数：

@@ -196,11 +196,25 @@ if(BUILD_TESTS)
         add_test(NAME SpmIpShmCondVarCrossProcTest COMMAND $<TARGET_FILE:spm_ip_condvar_crossproc_test>)
     endif()
 
+    # Add named semaphore access cross-process test
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_semaphore_access.c")
+        add_executable(spm_ip_named_semaphore_access_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_semaphore_access.c)
+        target_link_libraries(spm_ip_named_semaphore_access_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmNamedSemaphoreAccessTest COMMAND $<TARGET_FILE:spm_ip_named_semaphore_access_test>)
+    endif()
+    
     # Add named condition variable access cross-process test
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_condvar_access.c")
         add_executable(spm_ip_named_condvar_access_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_condvar_access.c)
         target_link_libraries(spm_ip_named_condvar_access_test spm_xp_shm_static)
         add_test(NAME SpmIpShmNamedCondVarAccessTest COMMAND $<TARGET_FILE:spm_ip_named_condvar_access_test>)
+    endif()
+    
+    # Add named mutex access cross-process test
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_mutex_access.c")
+        add_executable(spm_ip_named_mutex_access_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_mutex_access.c)
+        target_link_libraries(spm_ip_named_mutex_access_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmNamedMutexAccessTest COMMAND $<TARGET_FILE:spm_ip_named_mutex_access_test>)
     endif()
 
     # Add producer-consumer test only if both example targets were created.

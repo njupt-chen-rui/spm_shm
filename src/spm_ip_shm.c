@@ -963,7 +963,7 @@ SPM_IP_API spm_ip_error_t spm_ip_shm_allocate(spm_ip_shm_mgr_t* shm_mgr, const s
     shm_mgr->metadata->checksum = calculate_metadata_checksum(shm_mgr->metadata);
     release_global_lock(shm_mgr);
     *address = (void*)((uintptr_t)blk + sizeof(*blk));
-    fprintf(stderr, "Allocated %zu bytes at %p (block size %u)\n", size, *address, blk->size);
+    fprintf(stderr, "Allocated %zu bytes at %p (block size %llu)\n", size, *address, (unsigned long long)blk->size);
     return SPM_IP_SUCCESS;
 }
 
@@ -1285,6 +1285,80 @@ SPM_IP_API spm_ip_error_t spm_ip_named_mutex_find(spm_ip_shm_mgr_t* shm_mgr, con
     /* fallback: not found in registry */
     return SPM_IP_FAILED;
 }
+/* 销毁命名互斥量/信号量/条件变量实现
+ *
+ * 说明：
+ *  - 如果同步对象为 inline（e->object_offset != 0），销毁其内部资源并释放共享内存。
+ *  - 在修改注册表（将 entry 标记为无效）时持有全局锁，修改后更新 metadata 校验和并释放全局锁。
+ *  - 对于 OS 命名对象（e->object_offset == 0），根据平台尝试执行相应的 "unlink/close" 操作（best-effort），
+ *    同时将注册表条目标记为无效以避免后续查找命中。
+ */
+
+/* Helper: mark registry entry invalid under global lock (updates metadata checksum) */
+static void invalidate_sync_object_entry(spm_ip_shm_mgr_t* mgr, struct spm_ip_sync_object_entry* e) {
+    if (!mgr || !mgr->metadata || !e) return;
+    /* caller must hold global lock when calling; but we also allow call without lock for safety */
+    e->type = 0;
+    e->object_offset = 0;
+    mgr->metadata->checksum = calculate_metadata_checksum(mgr->metadata);
+}
+
+/* Mutex destroy */
+SPM_IP_API spm_ip_error_t spm_ip_named_mutex_destroy(spm_ip_shm_mgr_t* shm_mgr, const char* name) {
+    if (!shm_mgr || !name) return SPM_IP_FAILED;
+    struct spm_ip_sync_object_entry* e = NULL;
+    spm_ip_shm_offset_t eoff = 0;
+    if (find_sync_object_by_name(shm_mgr, name, &e, &eoff) != SPM_IP_SUCCESS) return SPM_IP_FAILED;
+    if (e->type != SPM_IP_SYNC_TYPE_MUTEX) return SPM_IP_FAILED;
+
+    /* If inline object stored in shared memory, destroy and deallocate it */
+    if (e->object_offset != 0) {
+        /* Protect registry update with global lock */
+        acquire_global_lock(shm_mgr);
+        /* Re-read entry pointer in case mapping changed (defensive) */
+        struct spm_ip_sync_object_entry* re = (struct spm_ip_sync_object_entry*)((uintptr_t)shm_mgr->base_address + eoff);
+        if (!re) { release_global_lock(shm_mgr); return SPM_IP_FAILED; }
+        /* get pointer to mutex object */
+        void* p = offset_to_ptr(shm_mgr, (spm_ip_shm_offset_t)re->object_offset);
+        if (!p) { release_global_lock(shm_mgr); return SPM_IP_FAILED; }
+        struct spm_ip_mutex* mut = (struct spm_ip_mutex*)p;
+        /* ensure not locked by someone else */
+        uint32_t owner = atomic_load((atomic_uint*)&mut->owner_pid);
+        uint32_t lock = atomic_load((atomic_uint*)&mut->lock);
+        if (owner != 0 || lock != 0) { release_global_lock(shm_mgr); return SPM_IP_FAILED; }
+        /* mark registry entry invalid and update checksum */
+        invalidate_sync_object_entry(shm_mgr, re);
+        release_global_lock(shm_mgr);
+        /* now free the mutex memory (deallocate will acquire global lock internally) */
+        return spm_ip_shm_deallocate(shm_mgr, mut);
+    } else {
+        /* object_offset==0: platform-level named mutex (best-effort) */
+#ifdef _WIN32
+        char norm_name[SPM_IP_MAX_NAME_LEN+1];
+        if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
+        /* Try to open the named mutex and close it (best-effort) */
+        HANDLE h = OpenMutexA(MUTEX_ALL_ACCESS, FALSE, norm_name);
+        acquire_global_lock(shm_mgr);
+        invalidate_sync_object_entry(shm_mgr, e);
+        release_global_lock(shm_mgr);
+        if (h) { CloseHandle(h); return SPM_IP_SUCCESS; }
+        /* If cannot open, still consider registry entry removed but return failed to indicate OS resource missing */
+        return SPM_IP_FAILED;
+#else
+        /* POSIX: no well-known OS-named mutex fallback implemented; just invalidate registry if present */
+        acquire_global_lock(shm_mgr);
+        invalidate_sync_object_entry(shm_mgr, e);
+        release_global_lock(shm_mgr);
+        return SPM_IP_SUCCESS;
+#endif
+    }
+}
+
+/* spm_ip_named_semaphore_destroy moved below the semaphore struct definition to avoid
+   'invalid use of undefined type' build errors. */
+
+/* spm_ip_named_condition_destroy moved below the condition struct definition to avoid
+   'invalid use of undefined type' build errors. */
 
 /* 获取当前进程ID函数
  * 返回当前进程的ID，转换为32位无符号整数
@@ -1419,6 +1493,66 @@ struct spm_ip_semaphore {
 #endif
     uint64_t name_offset; /* 名称偏移量 */
 };
+
+/* Semaphore destroy implementation (moved here so the full struct definition is visible) */
+SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_destroy(spm_ip_shm_mgr_t* shm_mgr, const char* name) {
+    if (!shm_mgr || !name) return SPM_IP_FAILED;
+    struct spm_ip_sync_object_entry* e = NULL;
+    spm_ip_shm_offset_t eoff = 0;
+    if (find_sync_object_by_name(shm_mgr, name, &e, &eoff) != SPM_IP_SUCCESS) return SPM_IP_FAILED;
+    if (e->type != SPM_IP_SYNC_TYPE_SEMAPHORE) return SPM_IP_FAILED;
+
+    if (e->object_offset != 0) {
+        acquire_global_lock(shm_mgr);
+        struct spm_ip_sync_object_entry* re = (struct spm_ip_sync_object_entry*)((uintptr_t)shm_mgr->base_address + eoff);
+        if (!re) { release_global_lock(shm_mgr); return SPM_IP_FAILED; }
+        void* p = offset_to_ptr(shm_mgr, (spm_ip_shm_offset_t)re->object_offset);
+        if (!p) { release_global_lock(shm_mgr); return SPM_IP_FAILED; }
+        struct spm_ip_semaphore* s = (struct spm_ip_semaphore*)p;
+#ifdef _WIN32
+        /* Windows inline semaphore not used in this implementation path; but handle defensively */
+        /* mark registry invalid then release lock */
+        invalidate_sync_object_entry(shm_mgr, re);
+        release_global_lock(shm_mgr);
+        /* nothing platform-specific to destroy for a Windows inline-case here */
+        (void)s;
+        return SPM_IP_SUCCESS;
+#else
+        /* POSIX inline semaphore: ensure safe to destroy (best-effort) */
+        /* mark registry invalid and release global lock before destroying/deallocating */
+        invalidate_sync_object_entry(shm_mgr, re);
+        release_global_lock(shm_mgr);
+        if (s->sem_ptr == NULL) {
+            sem_destroy(&s->sem_inline);
+            return spm_ip_shm_deallocate(shm_mgr, s);
+        } else {
+            /* sem_ptr != NULL implies this object was not inline (unexpected), just free */
+            return spm_ip_shm_deallocate(shm_mgr, s);
+        }
+#endif
+    } else {
+        /* object_offset == 0 => OS-named semaphore: attempt sem_unlink (POSIX) or CloseHandle (Windows) */
+#ifdef _WIN32
+        char norm_name[SPM_IP_MAX_NAME_LEN+1];
+        if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
+        HANDLE h = OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, FALSE, norm_name);
+        acquire_global_lock(shm_mgr);
+        invalidate_sync_object_entry(shm_mgr, e);
+        release_global_lock(shm_mgr);
+        if (h) { CloseHandle(h); return SPM_IP_SUCCESS; }
+        return SPM_IP_FAILED;
+#else
+        char norm_name[SPM_IP_MAX_NAME_LEN+1];
+        if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
+        int r = sem_unlink(norm_name);
+        acquire_global_lock(shm_mgr);
+        invalidate_sync_object_entry(shm_mgr, e);
+        release_global_lock(shm_mgr);
+        if (r == 0 || errno == ENOENT) return SPM_IP_SUCCESS;
+        return SPM_IP_FAILED;
+#endif
+    }
+}
 
 SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_create(spm_ip_shm_mgr_t* shm_mgr, const char* name, spm_ip_semaphore_t** semaphore, int init_val) {
     if (!shm_mgr || !name || !semaphore) return SPM_IP_FAILED;
@@ -1621,6 +1755,55 @@ struct spm_ip_condition {
 #endif
     uint64_t name_offset;            /* 名称偏移量 */
 };
+
+/* Condition destroy implementation (moved here so the full struct definition is visible) */
+SPM_IP_API spm_ip_error_t spm_ip_named_condition_destroy(spm_ip_shm_mgr_t* shm_mgr, const char* name) {
+    if (!shm_mgr || !name) return SPM_IP_FAILED;
+    struct spm_ip_sync_object_entry* e = NULL;
+    spm_ip_shm_offset_t eoff = 0;
+    if (find_sync_object_by_name(shm_mgr, name, &e, &eoff) != SPM_IP_SUCCESS) return SPM_IP_FAILED;
+    if (e->type != SPM_IP_SYNC_TYPE_COND) return SPM_IP_FAILED;
+
+    if (e->object_offset != 0) {
+        acquire_global_lock(shm_mgr);
+        struct spm_ip_sync_object_entry* re = (struct spm_ip_sync_object_entry*)((uintptr_t)shm_mgr->base_address + eoff);
+        if (!re) { release_global_lock(shm_mgr); return SPM_IP_FAILED; }
+        void* p = offset_to_ptr(shm_mgr, (spm_ip_shm_offset_t)re->object_offset);
+        if (!p) { release_global_lock(shm_mgr); return SPM_IP_FAILED; }
+        struct spm_ip_condition* c = (struct spm_ip_condition*)p;
+        /* mark registry invalid and release lock before destroying objects */
+        invalidate_sync_object_entry(shm_mgr, re);
+        release_global_lock(shm_mgr);
+#ifdef _WIN32
+        /* Windows inline condition not expected here; nothing to do */
+        (void)c;
+        return spm_ip_shm_deallocate(shm_mgr, c);
+#else
+        /* POSIX: destroy pthread cond and its internal mutex, then free shared memory */
+        pthread_mutex_destroy(&c->mutex);
+        pthread_cond_destroy(&c->cond);
+        return spm_ip_shm_deallocate(shm_mgr, c);
+#endif
+    } else {
+        /* object_offset == 0 => OS-named condition/event: attempt platform unlink/close and invalidate registry */
+#ifdef _WIN32
+        char norm_name[SPM_IP_MAX_NAME_LEN+1];
+        if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
+        HANDLE h = OpenEventA(EVENT_ALL_ACCESS, FALSE, norm_name);
+        acquire_global_lock(shm_mgr);
+        invalidate_sync_object_entry(shm_mgr, e);
+        release_global_lock(shm_mgr);
+        if (h) { CloseHandle(h); return SPM_IP_SUCCESS; }
+        return SPM_IP_FAILED;
+#else
+        /* POSIX: no fallback support for named condition (registry entry with offset==0 is unsupported) */
+        acquire_global_lock(shm_mgr);
+        invalidate_sync_object_entry(shm_mgr, e);
+        release_global_lock(shm_mgr);
+        return SPM_IP_SUCCESS;
+#endif
+    }
+}
 
 SPM_IP_API spm_ip_error_t spm_ip_named_condition_create(spm_ip_shm_mgr_t* shm_mgr, const char* name, spm_ip_condition_t** condition) {
     if (!shm_mgr || !name || !condition) return SPM_IP_FAILED;

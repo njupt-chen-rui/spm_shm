@@ -279,6 +279,15 @@ int main(void) {
     }
 
     printf("parent: cleaning up\n");
+    /* Destroy named condition and mutex explicitly before tearing down shared memory (best-effort) */
+    r = spm_ip_named_condition_destroy(mgr, COND_NAME);
+    if (r != SPM_IP_SUCCESS) {
+        fprintf(stderr, "parent: spm_ip_named_condition_destroy returned %d (continuing cleanup)\n", r);
+    }
+    r = spm_ip_named_mutex_destroy(mgr, MUTEX_NAME);
+    if (r != SPM_IP_SUCCESS) {
+        fprintf(stderr, "parent: spm_ip_named_mutex_destroy returned %d (continuing cleanup)\n", r);
+    }
     r = spm_ip_destroy_shm(&mgr, SHM_NAME);
     if (r != SPM_IP_SUCCESS) {
         fprintf(stderr, "parent: spm_ip_destroy_shm returned %d\n", r);

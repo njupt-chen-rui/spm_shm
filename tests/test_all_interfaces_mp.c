@@ -28,20 +28,265 @@
 
 #ifdef _WIN32
 
-/* Multi-process test uses fork/wait and POSIX shared objects.
- * Provide a stub main on Windows so the file compiles and the test suite
- * can be run on Windows without POSIX process primitives.
+/* Windows implementation: support parent/child modes in one executable.
+ * Usage:
+ *   parent: default (no args) -> creates shm, named objects, spawns children
+ *   child:  argv[1] == "child" -> runs child behavior (open shm, find objects, allocate, post sem)
+ *
+ * This preserves the original POSIX behavior under the #else branch.
  */
-int main(void) {
-    printf("multi-process interface tests are POSIX-only; skipping on Windows\n");
+#include <windows.h>
+#include <process.h>
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "spm_ip_shm.h"
+
+#ifndef CHILD_COUNT
+#define CHILD_COUNT 3
+#endif
+#ifndef CHILD_ITER
+#define CHILD_ITER 1
+#endif
+
+static const char* SHM_NAME = "spm_ip_test_mp_all_interfaces";
+
+static int child_main(int id) {
+    spm_ip_shm_mgr_t* child_mgr = NULL;
+    DWORD pid = GetCurrentProcessId();
+
+    if (spm_ip_open_shm(&child_mgr, SHM_NAME) != SPM_IP_SUCCESS) {
+        fprintf(stderr, "child %d (pid=%u): open_shm failed\n", id, (unsigned)pid);
+        fflush(stderr);
+        return 10 + id;
+    }
+    fprintf(stderr, "child %d (pid=%u): open_shm succeeded, child_mgr=%p\n", id, (unsigned)pid, (void*)child_mgr);
+    fflush(stderr);
+
+    spm_ip_mutex_t* cmutex = NULL;
+    if (spm_ip_named_mutex_find(child_mgr, "mp_mutex", &cmutex) != SPM_IP_SUCCESS) {
+        fprintf(stderr, "child %d (pid=%u): named_mutex_find failed\n", id, (unsigned)pid);
+        fflush(stderr);
+        spm_ip_delete_shm_mgr(&child_mgr);
+        return 20 + id;
+    }
+    fprintf(stderr, "child %d (pid=%u): named_mutex_find succeeded, cmutex=%p\n", id, (unsigned)pid, (void*)cmutex);
+    fflush(stderr);
+
+    spm_ip_semaphore_t* csem = NULL;
+    if (spm_ip_named_semaphore_find(child_mgr, "mp_sem", &csem) != SPM_IP_SUCCESS) {
+        fprintf(stderr, "child %d (pid=%u): named_semaphore_find failed\n", id, (unsigned)pid);
+        fflush(stderr);
+        spm_ip_delete_shm_mgr(&child_mgr);
+        return 30 + id;
+    }
+    fprintf(stderr, "child %d (pid=%u): named_semaphore_find succeeded, csem=%p\n", id, (unsigned)pid, (void*)csem);
+    fflush(stderr);
+
+    fprintf(stderr, "child %d (pid=%u): attempting mutex_lock on %p\n", id, (unsigned)pid, (void*)cmutex);
+    fflush(stderr);
+    if (spm_ip_mutex_lock(cmutex) != SPM_IP_SUCCESS) {
+        fprintf(stderr, "child %d (pid=%u): mutex_lock failed\n", id, (unsigned)pid);
+        fflush(stderr);
+        spm_ip_delete_shm_mgr(&child_mgr);
+        return 40 + id;
+    }
+    fprintf(stderr, "child %d (pid=%u): mutex_lock succeeded\n", id, (unsigned)pid);
+    fflush(stderr);
+
+    char objname[64];
+    snprintf(objname, sizeof(objname), "child_obj_%d", id);
+    void* addr = NULL;
+    if (spm_ip_shm_named_allocate(child_mgr, objname, 256, &addr) != SPM_IP_SUCCESS) {
+        fprintf(stderr, "child %d (pid=%u): named_allocate failed\n", id, (unsigned)pid);
+        fflush(stderr);
+        spm_ip_mutex_unlock(cmutex);
+        spm_ip_delete_shm_mgr(&child_mgr);
+        return 50 + id;
+    }
+    snprintf((char*)addr, 256, "hello from child %d (pid=%u)", id, (unsigned)pid);
+    fprintf(stderr, "child %d (pid=%u): named_allocate '%s' -> %p, wrote: '%s'\n", id, (unsigned)pid, objname, addr, (char*)addr);
+    fflush(stderr);
+
+    fprintf(stderr, "child %d (pid=%u): about to unlock mutex %p\n", id, (unsigned)pid, (void*)cmutex);
+    fflush(stderr);
+    if (spm_ip_mutex_unlock(cmutex) != SPM_IP_SUCCESS) {
+        fprintf(stderr, "child %d (pid=%u): mutex_unlock failed\n", id, (unsigned)pid);
+        fflush(stderr);
+    } else {
+        fprintf(stderr, "child %d (pid=%u): mutex_unlock succeeded\n", id, (unsigned)pid);
+        fflush(stderr);
+    }
+
+    fprintf(stderr, "child %d (pid=%u): about to semaphore_post %p\n", id, (unsigned)pid, (void*)csem);
+    fflush(stderr);
+    if (spm_ip_semaphore_post(csem) != SPM_IP_SUCCESS) {
+        fprintf(stderr, "child %d (pid=%u): semaphore_post failed\n", id, (unsigned)pid);
+        fflush(stderr);
+    } else {
+        fprintf(stderr, "child %d (pid=%u): semaphore_post succeeded\n", id, (unsigned)pid);
+        fflush(stderr);
+    }
+
+    fprintf(stderr, "child %d (pid=%u): child exiting with code 0\n", id, (unsigned)pid);
+    fflush(stderr);
+    spm_ip_delete_shm_mgr(&child_mgr);
     return 0;
 }
 
-#else
+int main(int argc, char** argv) {
+    if (argc > 1 && strcmp(argv[1], "child") == 0) {
+        int id = (argc > 2) ? atoi(argv[2]) : 0;
+        return child_main(id);
+    }
 
+    spm_ip_shm_mgr_t* parent_mgr = NULL;
+    size_t shm_size = 4 * 1024 * 1024;
+
+    if (spm_ip_create_shm(&parent_mgr, SHM_NAME, shm_size) != SPM_IP_SUCCESS) {
+        if (spm_ip_open_shm(&parent_mgr, SHM_NAME) == SPM_IP_SUCCESS) {
+            /* opened existing mapping, continue */
+        } else {
+            char alt_name[256];
+            snprintf(alt_name, sizeof(alt_name), "/%s", SHM_NAME);
+            /* ignore errors from unlink; tests may provide shm_unlink stub elsewhere */
+            shm_unlink(SHM_NAME);
+            shm_unlink(alt_name);
+            if (spm_ip_create_shm(&parent_mgr, SHM_NAME, shm_size) != SPM_IP_SUCCESS) {
+                fprintf(stderr, "parent (pid=%u): create_shm failed after retry\n", (unsigned)GetCurrentProcessId());
+                fflush(stderr);
+                return 1;
+            }
+        }
+    }
+
+    spm_ip_mutex_t* pmutex = NULL;
+    if (spm_ip_named_mutex_create(parent_mgr, "mp_mutex", &pmutex) != SPM_IP_SUCCESS) {
+        fprintf(stderr, "parent (pid=%u): named_mutex_create failed\n", (unsigned)GetCurrentProcessId());
+        fflush(stderr);
+        spm_ip_destroy_shm(&parent_mgr, SHM_NAME);
+        return 2;
+    }
+    fprintf(stderr, "parent (pid=%u): named_mutex_create succeeded, mutex=%p\n", (unsigned)GetCurrentProcessId(), (void*)pmutex);
+    fflush(stderr);
+
+    spm_ip_semaphore_t* psem = NULL;
+    if (spm_ip_named_semaphore_create(parent_mgr, "mp_sem", &psem, 0) != SPM_IP_SUCCESS) {
+        fprintf(stderr, "parent (pid=%u): named_semaphore_create failed\n", (unsigned)GetCurrentProcessId());
+        fflush(stderr);
+        spm_ip_destroy_shm(&parent_mgr, SHM_NAME);
+        return 3;
+    }
+    fprintf(stderr, "parent (pid=%u): named_semaphore_create succeeded, sem=%p\n", (unsigned)GetCurrentProcessId(), (void*)psem);
+    fflush(stderr);
+
+    PROCESS_INFORMATION pi[CHILD_COUNT];
+    STARTUPINFOA si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    char exe_path[MAX_PATH];
+    if (GetModuleFileNameA(NULL, exe_path, MAX_PATH) == 0) {
+        fprintf(stderr, "parent: GetModuleFileNameA failed\n");
+        spm_ip_destroy_shm(&parent_mgr, SHM_NAME);
+        return 4;
+    }
+
+    for (int i = 0; i < CHILD_COUNT; ++i) {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "\"%s\" child %d", exe_path, i);
+        ZeroMemory(&pi[i], sizeof(pi[i]));
+
+        if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi[i])) {
+            fprintf(stderr, "CreateProcess failed for child %d (err=%lu)\n", i, GetLastError());
+            fflush(stderr);
+            // cleanup already created processes
+            for (int j = 0; j < i; ++j) {
+                TerminateProcess(pi[j].hProcess, 1);
+                CloseHandle(pi[j].hProcess);
+                CloseHandle(pi[j].hThread);
+            }
+            spm_ip_destroy_shm(&parent_mgr, SHM_NAME);
+            return 4;
+        }
+    }
+
+    // Parent: wait for CHILD_COUNT posts on semaphore
+    for (int i = 0; i < CHILD_COUNT; ++i) {
+        if (spm_ip_semaphore_wait(psem) != SPM_IP_SUCCESS) {
+            fprintf(stderr, "parent (pid=%u): semaphore_wait failed at iteration %d\n", (unsigned)GetCurrentProcessId(), i);
+            fflush(stderr);
+        } else {
+            fprintf(stderr, "parent (pid=%u): semaphore_wait returned for iteration %d\n", (unsigned)GetCurrentProcessId(), i);
+            fflush(stderr);
+        }
+    }
+
+    // Now verify each child's named allocation is visible and contains expected string
+    for (int i = 0; i < CHILD_COUNT; ++i) {
+        char objname[64];
+        snprintf(objname, sizeof(objname), "child_obj_%d", i);
+        void* found = NULL;
+        fprintf(stderr, "parent (pid=%u): looking for name '%s'\n", (unsigned)GetCurrentProcessId(), objname);
+        fflush(stderr);
+        if (spm_ip_find_address_by_name(parent_mgr, objname, &found) != SPM_IP_SUCCESS) {
+            fprintf(stderr, "parent (pid=%u): find_address_by_name failed for %s\n", (unsigned)GetCurrentProcessId(), objname);
+            fflush(stderr);
+        } else {
+            fprintf(stderr, "parent (pid=%u): find_address_by_name succeeded for %s -> %p\n", (unsigned)GetCurrentProcessId(), objname, found);
+            fflush(stderr);
+            printf("parent: found %s -> '%s'\n", objname, (char*)found);
+            if (spm_ip_shm_named_deallocate(parent_mgr, objname) != SPM_IP_SUCCESS) {
+                fprintf(stderr, "parent (pid=%u): named_deallocate failed for %s\n", (unsigned)GetCurrentProcessId(), objname);
+                fflush(stderr);
+            } else {
+                fprintf(stderr, "parent (pid=%u): named_deallocate succeeded for %s\n", (unsigned)GetCurrentProcessId(), objname);
+                fflush(stderr);
+            }
+        }
+    }
+
+    // Wait for all children to exit and collect exit codes
+    for (int i = 0; i < CHILD_COUNT; ++i) {
+        DWORD code = 0;
+        fprintf(stderr, "parent (pid=%u): waiting for child process handle=%p\n", (unsigned)GetCurrentProcessId(), (void*)pi[i].hProcess);
+        fflush(stderr);
+        WaitForSingleObject(pi[i].hProcess, INFINITE);
+        if (GetExitCodeProcess(pi[i].hProcess, &code)) {
+            fprintf(stderr, "parent (pid=%u): child process exit code=%lu\n", (unsigned)GetCurrentProcessId(), code);
+        } else {
+            fprintf(stderr, "parent (pid=%u): GetExitCodeProcess failed err=%lu\n", (unsigned)GetCurrentProcessId(), GetLastError());
+        }
+        CloseHandle(pi[i].hProcess);
+        CloseHandle(pi[i].hThread);
+        fflush(stderr);
+    }
+
+    // Cleanup manager without unlinking
+    if (spm_ip_delete_shm_mgr(&parent_mgr) != SPM_IP_SUCCESS) {
+        fprintf(stderr, "parent: delete_shm_mgr failed\n");
+    }
+
+    // Attempt to open and destroy mapping to ensure unlink on implementations that require it
+    spm_ip_shm_mgr_t* mgr_to_destroy = NULL;
+    if (spm_ip_open_shm(&mgr_to_destroy, SHM_NAME) == SPM_IP_SUCCESS) {
+        if (spm_ip_destroy_shm(&mgr_to_destroy, SHM_NAME) != SPM_IP_SUCCESS) {
+            fprintf(stderr, "parent: destroy_shm failed\n");
+        }
+    }
+
+    printf("multi-process interface tests completed\n");
+    return 0;
+}
+ 
+#else
+ 
+#if !defined(_WIN32)
 #include <unistd.h>
 #include <sys/wait.h>
 #include <sys/types.h>
+#endif
 #include <assert.h>
 
 #include "spm_ip_shm.h"
