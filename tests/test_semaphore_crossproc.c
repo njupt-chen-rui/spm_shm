@@ -16,18 +16,16 @@
 #include <stdbool.h>
 
 #ifdef _WIN32
-
-int main(void) {
-    printf("semaphore cross-process tests are POSIX-only; skipping on Windows\n");
-    return 0;
-}
-
+#include <windows.h>
+#include <process.h>
+#include <assert.h>
 #else
-
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <assert.h>
+#endif
+
 #include "spm_ip_shm.h"
 
 #define RELEASE_CHILD_COUNT 4
@@ -65,7 +63,11 @@ static int child_release_waiter(int id) {
         spm_ip_delete_shm_mgr(&mgr);
         return 4;
     }
+#ifdef _WIN32
+    snprintf((char*)addr, 128, "released id=%d pid=%lu", id, (unsigned long)GetCurrentProcessId());
+#else
     snprintf((char*)addr, 128, "released id=%d pid=%d", id, (int)getpid());
+#endif
     spm_ip_delete_shm_mgr(&mgr);
     return 0;
 }
@@ -97,12 +99,17 @@ static int child_try_wait(int id) {
         spm_ip_delete_shm_mgr(&mgr);
         return 4;
     }
+#ifdef _WIN32
+    snprintf((char*)addr, 64, "try_result id=%d success=%d pid=%lu", id, success ? 1 : 0, (unsigned long)GetCurrentProcessId());
+#else
     snprintf((char*)addr, 64, "try_result id=%d success=%d pid=%d", id, success ? 1 : 0, (int)getpid());
+#endif
     spm_ip_delete_shm_mgr(&mgr);
     return success ? 0 : 10;
 }
 
 int main(int argc, char** argv) {
+    /* Child mode detection (used by Windows and when parent execs child on POSIX) */
     if (argc > 1 && strcmp(argv[1], "child_release") == 0) {
         int id = (argc > 2) ? atoi(argv[2]) : 0;
         return child_release_waiter(id);
@@ -131,6 +138,49 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+#ifdef _WIN32
+    /* Spawn child processes using CreateProcess */
+    PROCESS_INFORMATION pinfo[RELEASE_CHILD_COUNT];
+    STARTUPINFOA si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    char exe_path[MAX_PATH];
+    if (GetModuleFileNameA(NULL, exe_path, MAX_PATH) == 0) {
+        fprintf(stderr, "parent: GetModuleFileNameA failed\n");
+        spm_ip_destroy_shm(&mgr, SHM_NAME);
+        return 3;
+    }
+    for (int i = 0; i < RELEASE_CHILD_COUNT; ++i) {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "\"%s\" child_release %d", exe_path, i);
+        ZeroMemory(&pinfo[i], sizeof(pinfo[i]));
+        if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pinfo[i])) {
+            fprintf(stderr, "parent: CreateProcess failed for child %d (err=%lu)\n", i, GetLastError());
+            for (int j=0;j<i;j++) {
+                TerminateProcess(pinfo[j].hProcess, 1);
+                CloseHandle(pinfo[j].hProcess); CloseHandle(pinfo[j].hThread);
+            }
+            spm_ip_destroy_shm(&mgr, SHM_NAME);
+            return 4;
+        }
+    }
+    /* Give children time to block on semaphore */
+    Sleep(1000);
+
+    /* Post semaphore RELEASE_CHILD_COUNT times to release children */
+    for (int i = 0; i < RELEASE_CHILD_COUNT; ++i) {
+        if (spm_ip_semaphore_post(sem_release) != SPM_IP_SUCCESS) {
+            fprintf(stderr, "parent: semaphore_post failed at %d\n", i);
+        }
+    }
+
+    /* wait for children and verify named allocations */
+    for (int i = 0; i < RELEASE_CHILD_COUNT; ++i) {
+        WaitForSingleObject(pinfo[i].hProcess, INFINITE);
+        CloseHandle(pinfo[i].hProcess); CloseHandle(pinfo[i].hThread);
+    }
+
+#else
     pid_t pids[RELEASE_CHILD_COUNT];
     for (int i = 0; i < RELEASE_CHILD_COUNT; ++i) {
         pid_t pid = fork();
@@ -147,22 +197,20 @@ int main(int argc, char** argv) {
             pids[i] = pid;
         }
     }
-
     /* give children time to block on semaphore */
     sleep(1);
-
     /* Post semaphore RELEASE_CHILD_COUNT times to release children */
     for (int i = 0; i < RELEASE_CHILD_COUNT; ++i) {
         if (spm_ip_semaphore_post(sem_release) != SPM_IP_SUCCESS) {
             fprintf(stderr, "parent: semaphore_post failed at %d\n", i);
         }
     }
-
     /* wait for children and verify named allocations */
     for (int i = 0; i < RELEASE_CHILD_COUNT; ++i) {
         int status = 0;
         waitpid(pids[i], &status, 0);
     }
+#endif
 
     for (int i = 0; i < RELEASE_CHILD_COUNT; ++i) {
         char objname[64];
@@ -185,6 +233,30 @@ int main(int argc, char** argv) {
         return 4;
     }
 
+#ifdef _WIN32
+    /* spawn child_try processes */
+    PROCESS_INFORMATION pinfo2[TRY_WAIT_CHILD_COUNT];
+    ZeroMemory(&si, sizeof(si));
+    for (int i = 0; i < TRY_WAIT_CHILD_COUNT; ++i) {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "\"%s\" child_try %d", exe_path, i);
+        ZeroMemory(&pinfo2[i], sizeof(pinfo2[i]));
+        if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pinfo2[i])) {
+            fprintf(stderr, "parent: CreateProcess failed for child_try %d (err=%lu)\n", i, GetLastError());
+            for (int j=0;j<i;j++) {
+                TerminateProcess(pinfo2[j].hProcess, 1);
+                CloseHandle(pinfo2[j].hProcess); CloseHandle(pinfo2[j].hThread);
+            }
+            spm_ip_destroy_shm(&mgr, SHM_NAME);
+            return 5;
+        }
+    }
+    /* wait for children */
+    for (int i = 0; i < TRY_WAIT_CHILD_COUNT; ++i) {
+        WaitForSingleObject(pinfo2[i].hProcess, INFINITE);
+        CloseHandle(pinfo2[i].hProcess); CloseHandle(pinfo2[i].hThread);
+    }
+#else
     pid_t p2[TRY_WAIT_CHILD_COUNT];
     for (int i = 0; i < TRY_WAIT_CHILD_COUNT; ++i) {
         pid_t pid = fork();
@@ -201,12 +273,12 @@ int main(int argc, char** argv) {
             p2[i] = pid;
         }
     }
-
     /* wait for children */
     for (int i = 0; i < TRY_WAIT_CHILD_COUNT; ++i) {
         int status = 0;
         waitpid(p2[i], &status, 0);
     }
+#endif
 
     /* count successes */
     int success_count = 0;
@@ -233,5 +305,3 @@ int main(int argc, char** argv) {
     printf("semaphore cross-process tests completed\n");
     return 0;
 }
-
-#endif

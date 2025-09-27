@@ -19,8 +19,179 @@
 
 #ifdef _WIN32
 
-int main(void) {
-    printf("named semaphore cross-process tests are POSIX-only; skipping on Windows\n");
+#include <windows.h>
+#include <process.h>
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "spm_ip_shm.h"
+
+static const char* SHM_NAME_WIN = "test_named_semaphore_shm";
+static const char* SEM_NAME_WIN = "test_named_semaphore_sem";
+
+/* Windows child: open shm, find named semaphore, signal ready via stdout, wait on semaphore */
+static int child_process_win(void) {
+    spm_ip_shm_mgr_t* mgr = NULL;
+    spm_ip_semaphore_t* sem = NULL;
+    DWORD pid = GetCurrentProcessId();
+
+    if (spm_ip_open_shm(&mgr, SHM_NAME_WIN) != SPM_IP_SUCCESS) {
+        fprintf(stderr, "child (pid=%lu): spm_ip_open_shm failed\n", (unsigned long)pid);
+        return 1;
+    }
+    if (spm_ip_named_semaphore_find(mgr, SEM_NAME_WIN, &sem) != SPM_IP_SUCCESS || sem == NULL) {
+        fprintf(stderr, "child (pid=%lu): spm_ip_named_semaphore_find failed\n", (unsigned long)pid);
+        spm_ip_delete_shm_mgr(&mgr);
+        return 2;
+    }
+
+    /* notify parent ready by writing one byte to stdout (parent redirects child's stdout) */
+    {
+        DWORD written = 0;
+        if (!WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "1", 1, &written, NULL) || written != 1) {
+            fprintf(stderr, "child (pid=%lu): WriteFile to stdout failed\n", (unsigned long)pid);
+            spm_ip_delete_shm_mgr(&mgr);
+            return 3;
+        }
+    }
+
+    /* wait on semaphore (should block until parent posts) */
+    if (spm_ip_semaphore_wait(sem) != SPM_IP_SUCCESS) {
+        fprintf(stderr, "child (pid=%lu): spm_ip_semaphore_wait failed\n", (unsigned long)pid);
+        spm_ip_delete_shm_mgr(&mgr);
+        return 4;
+    }
+
+    spm_ip_delete_shm_mgr(&mgr);
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    /* child mode */
+    if (argc > 1 && strcmp(argv[1], "child") == 0) {
+        return child_process_win();
+    }
+
+    spm_ip_shm_mgr_t* mgr = NULL;
+    spm_ip_semaphore_t* sem = NULL;
+    size_t shm_size = 1024 * 1024;
+    int r;
+
+    /* cleanup previous run if present */
+    {
+        spm_ip_shm_mgr_t* old = NULL;
+        if (spm_ip_open_shm(&old, SHM_NAME_WIN) == SPM_IP_SUCCESS) {
+            spm_ip_destroy_shm(&old, SHM_NAME_WIN);
+            old = NULL;
+        }
+    }
+
+    r = spm_ip_create_shm(&mgr, SHM_NAME_WIN, shm_size);
+    if (r != SPM_IP_SUCCESS) {
+        fprintf(stderr, "parent: spm_ip_create_shm failed\n");
+        return 1;
+    }
+
+    if (spm_ip_named_semaphore_create(mgr, SEM_NAME_WIN, &sem, 0) != SPM_IP_SUCCESS || sem == NULL) {
+        fprintf(stderr, "parent: spm_ip_named_semaphore_create failed\n");
+        spm_ip_destroy_shm(&mgr, SHM_NAME_WIN);
+        return 2;
+    }
+
+    /* create anonymous pipe; child stdout -> write end */
+    SECURITY_ATTRIBUTES sa;
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    sa.lpSecurityDescriptor = NULL;
+    HANDLE readPipe = NULL, writePipe = NULL;
+    if (!CreatePipe(&readPipe, &writePipe, &sa, 0)) {
+        fprintf(stderr, "parent: CreatePipe failed (%lu)\n", GetLastError());
+        spm_ip_named_semaphore_destroy(mgr, SEM_NAME_WIN);
+        spm_ip_destroy_shm(&mgr, SHM_NAME_WIN);
+        return 3;
+    }
+
+    /* make readPipe non-inheritable so only child inherits write end */
+    SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags |= STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = writePipe;
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+
+    char exe_path[MAX_PATH];
+    if (GetModuleFileNameA(NULL, exe_path, MAX_PATH) == 0) {
+        fprintf(stderr, "parent: GetModuleFileNameA failed\n");
+        CloseHandle(readPipe);
+        CloseHandle(writePipe);
+        spm_ip_named_semaphore_destroy(mgr, SEM_NAME_WIN);
+        spm_ip_destroy_shm(&mgr, SHM_NAME_WIN);
+        return 4;
+    }
+
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "\"%s\" child", exe_path);
+
+    ZeroMemory(&pi, sizeof(pi));
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+        fprintf(stderr, "parent: CreateProcess failed (%lu)\n", GetLastError());
+        CloseHandle(readPipe);
+        CloseHandle(writePipe);
+        spm_ip_named_semaphore_destroy(mgr, SEM_NAME_WIN);
+        spm_ip_destroy_shm(&mgr, SHM_NAME_WIN);
+        return 5;
+    }
+
+    /* parent no longer needs writePipe handle */
+    CloseHandle(writePipe);
+
+    /* wait for child's readiness byte on readPipe */
+    {
+        char buf = 0;
+        DWORD read = 0;
+        if (!ReadFile(readPipe, &buf, 1, &read, NULL) || read != 1) {
+            fprintf(stderr, "parent: ReadFile from pipe failed or timed out\n");
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+            CloseHandle(readPipe);
+            spm_ip_named_semaphore_destroy(mgr, SEM_NAME_WIN);
+            spm_ip_destroy_shm(&mgr, SHM_NAME_WIN);
+            return 6;
+        }
+    }
+
+    /* now post the semaphore to wake child */
+    if (spm_ip_semaphore_post(sem) != SPM_IP_SUCCESS) {
+        fprintf(stderr, "parent: spm_ip_semaphore_post failed\n");
+    }
+
+    /* wait for child to exit */
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(readPipe);
+
+    if (code != 0) {
+        fprintf(stderr, "parent: child exited with code %lu\n", code);
+        spm_ip_named_semaphore_destroy(mgr, SEM_NAME_WIN);
+        spm_ip_destroy_shm(&mgr, SHM_NAME_WIN);
+        return 7;
+    }
+
+    /* cleanup */
+    if (spm_ip_named_semaphore_destroy(mgr, SEM_NAME_WIN) != SPM_IP_SUCCESS) {
+        fprintf(stderr, "parent: spm_ip_named_semaphore_destroy failed\n");
+    }
+    spm_ip_destroy_shm(&mgr, SHM_NAME_WIN);
+
+    printf("named semaphore cross-process test completed successfully\n");
     return 0;
 }
 

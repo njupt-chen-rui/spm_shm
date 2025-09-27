@@ -84,25 +84,49 @@ int main(int argc, char** argv) {
     }
 
 #ifdef _WIN32
-    /* spawn child processes */
+    /* spawn child processes (robust CreateProcess argv handling) */
     char exe_path[MAX_PATH];
     DWORD len = GetModuleFileNameA(NULL, exe_path, MAX_PATH);
-    if (len==0) { fprintf(stderr,"GetModuleFileName failed\n"); return 3; }
+    if (len == 0) {
+        fprintf(stderr, "parent: GetModuleFileName failed\n");
+        spm_ip_destroy_shm(&g_mgr, shm_name);
+        return 3;
+    }
     PROCESS_INFORMATION pi[CHILD_COUNT];
-    for (int i=0;i<CHILD_COUNT;i++) {
-        char cmd[512];
+    for (int i = 0; i < CHILD_COUNT; ++i) {
+        char cmd[1024];
+        /* Primary form: full command line with quoted exe path */
         snprintf(cmd, sizeof(cmd), "\"%s\" child %s %d %d", exe_path, shm_name, CHILD_ITERATIONS, i);
-        STARTUPINFOA si; ZeroMemory(&si,sizeof(si)); si.cb=sizeof(si);
+        STARTUPINFOA si;
+        ZeroMemory(&si, sizeof(si));
+        si.cb = sizeof(si);
         ZeroMemory(&pi[i], sizeof(pi[i]));
-        if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi[i])) {
-            fprintf(stderr,"CreateProcess failed for child %d\n", i);
+
+        BOOL created = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi[i]);
+        if (!created) {
+            /* Fallback: provide exe as application name and a separate command line */
+            char cmd2[512];
+            snprintf(cmd2, sizeof(cmd2), "child %s %d %d", shm_name, CHILD_ITERATIONS, i);
+            created = CreateProcessA(exe_path, cmd2, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi[i]);
+        }
+        if (!created) {
+            fprintf(stderr, "parent: CreateProcess failed for child %d (err=%lu)\n", i, GetLastError());
+            /* terminate any already-started children */
+            for (int j = 0; j < i; ++j) {
+                TerminateProcess(pi[j].hProcess, 1);
+                CloseHandle(pi[j].hProcess);
+                CloseHandle(pi[j].hThread);
+            }
+            spm_ip_destroy_shm(&g_mgr, shm_name);
             return 4;
         }
     }
+
     /* wait for children */
-    for (int i=0;i<CHILD_COUNT;i++) {
+    for (int i = 0; i < CHILD_COUNT; ++i) {
         WaitForSingleObject(pi[i].hProcess, INFINITE);
-        CloseHandle(pi[i].hProcess); CloseHandle(pi[i].hThread);
+        CloseHandle(pi[i].hProcess);
+        CloseHandle(pi[i].hThread);
     }
 #else
     pid_t pids[CHILD_COUNT];

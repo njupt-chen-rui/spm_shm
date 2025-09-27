@@ -153,6 +153,20 @@ if(BUILD_TESTS)
         add_test(NAME SpmIpShmReuseTest COMMAND $<TARGET_FILE:spm_shm_reuse_test>)
     endif()
 
+    # Sync registry fill/invalidate test: fill registry, invalidate half entries, then re-create
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sync_registry_fill.c")
+        add_executable(spm_ip_sync_registry_fill_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sync_registry_fill.c)
+        target_link_libraries(spm_ip_sync_registry_fill_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmSyncRegistryFillTest COMMAND $<TARGET_FILE:spm_ip_sync_registry_fill_test>)
+    endif()
+
+    # Sync registry small test: create 3 named semaphores, destroy middle, recreate and verify reuse
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sync_registry_small.c")
+        add_executable(spm_ip_sync_registry_small_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sync_registry_small.c)
+        target_link_libraries(spm_ip_sync_registry_small_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmSyncRegistrySmallTest COMMAND $<TARGET_FILE:spm_ip_sync_registry_small_test>)
+    endif()
+
 
     # Add concurrent multi-process stress test for spm_ip_shm
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_ip_concurrent.c")
@@ -202,6 +216,13 @@ if(BUILD_TESTS)
         target_link_libraries(spm_ip_named_semaphore_access_test spm_xp_shm_static)
         add_test(NAME SpmIpShmNamedSemaphoreAccessTest COMMAND $<TARGET_FILE:spm_ip_named_semaphore_access_test>)
     endif()
+
+    # Add small named semaphore cross-process test (POSIX + Windows child-mode)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_semaphore_small.c")
+        add_executable(spm_ip_named_semaphore_small_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_semaphore_small.c)
+        target_link_libraries(spm_ip_named_semaphore_small_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmNamedSemaphoreSmallTest COMMAND $<TARGET_FILE:spm_ip_named_semaphore_small_test>)
+    endif()
     
     # Add named condition variable access cross-process test
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_condvar_access.c")
@@ -217,21 +238,52 @@ if(BUILD_TESTS)
         add_test(NAME SpmIpShmNamedMutexAccessTest COMMAND $<TARGET_FILE:spm_ip_named_mutex_access_test>)
     endif()
 
-    # Add producer-consumer test only if both example targets were created.
-    if(TARGET spm_ip_producer AND TARGET spm_ip_consumer)
-        # Use platform-specific invocation to avoid using shell background (&) which breaks on Windows/multi-config.
-        if(WIN32)
-            # On Windows: invoke PowerShell to start producer in background, sleep briefly, then run consumer.
-            # Start-Process without conflicting options; then sleep and invoke consumer.
-            add_test(NAME ProducerConsumerTest
-                     COMMAND PowerShell -NoProfile -NonInteractive -Command "& { Start-Process -FilePath \"$<TARGET_FILE:spm_ip_producer>\" -ArgumentList '--count','10','--interval','100'; Start-Sleep -Seconds 1; & \"$<TARGET_FILE:spm_ip_consumer>\" --count 10 }")
-        else()
-            # On Unix-like systems: run producer in background, sleep briefly, then run consumer.
-            # Simpler quoting avoids nested escaped quotes which CMake can mis-handle.
-            add_test(NAME ProducerConsumerTest
-                     COMMAND /bin/sh -c "$<TARGET_FILE:spm_ip_producer> --count 10 --interval 100 & sleep 1; $<TARGET_FILE:spm_ip_consumer> --count 10")
-        endif()
+    # Prefer a unified multi-producer / multi-consumer test.
+    # If a dedicated MPMC test target exists, use it as the single combined test.
+    # Otherwise, if both producer and consumer example targets exist, create a single
+    # ProducerConsumerTest that runs both processes together (platform-specific fallback).
+    if(TARGET spm_ip_mpmc_test)
+        add_test(NAME SPMShmMPMCTest COMMAND $<TARGET_FILE:spm_ip_mpmc_test> 3 3 200 64)
+        set_tests_properties(SPMShmMPMCTest PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+    elseif(TARGET spm_ip_producer AND TARGET spm_ip_consumer)
+        # Fallback: add separate Producer and Consumer tests but force ordering so they run
+        # as a single logical step. This avoids complex shell quoting on Windows while
+        # preserving test granularity for easier debugging.
+        add_test(NAME ProducerTest COMMAND $<TARGET_FILE:spm_ip_producer> --count 10 --interval 100)
+        add_test(NAME ConsumerTest COMMAND $<TARGET_FILE:spm_ip_consumer> --count 10)
+        # Ensure tests run serially and consumer runs after producer to avoid races
+        set_tests_properties(ProducerTest PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+        set_tests_properties(ConsumerTest PROPERTIES DEPENDS ProducerTest TIMEOUT 120 RUN_SERIAL TRUE)
     endif()
+endif()
+
+# Set TIMEOUT and RUN_SERIAL for multi-process tests to avoid hangs and ordering issues on Windows/CI.
+# Each property block is guarded by an existence check so it only applies when the corresponding test was added.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_ip_concurrent.c")
+    set_tests_properties(SpmIpShmConcurrentTest PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_ip_mpmc.c")
+    set_tests_properties(SpmIpShmMpmcTest PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_all_interfaces_mp.c")
+    set_tests_properties(SpmIpShmAllInterfacesMpTest PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_semaphore_crossproc.c")
+    set_tests_properties(SpmIpShmSemaphoreCrossProcTest PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_condvar_crossproc.c")
+    set_tests_properties(SpmIpShmCondVarCrossProcTest PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_condvar_access.c")
+    set_tests_properties(SpmIpShmNamedCondVarAccessTest PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+endif()
+
+# Set timeout and run-serial for the small named semaphore test if present
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_semaphore_small.c")
+    set_tests_properties(SpmIpShmNamedSemaphoreSmallTest PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shm_reuse.c")
+    set_tests_properties(SpmIpShmReuseTest PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
 endif()
 
 # Optional: Build examples

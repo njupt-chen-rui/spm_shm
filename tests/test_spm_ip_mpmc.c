@@ -306,8 +306,87 @@ int main(int argc, char** argv) {
     g_mgr = mgr;
 #ifdef _WIN32
     /* Windows process spawning: use CreateProcess and pass args "prod"/"cons" */
-    /* For brevity this example does not implement Windows spawning here; run children manually. */
-    fprintf(stderr, "Windows: please run children manually: exe prod/cons %s <iterations> <id>\n", shm_name);
+    int total_children = producers + consumers;
+    PROCESS_INFORMATION* pinfo = (PROCESS_INFORMATION*)calloc((size_t)total_children, sizeof(PROCESS_INFORMATION));
+    if (!pinfo) {
+        fprintf(stderr, "parent: failed to allocate PROCESS_INFORMATION array\n");
+        spm_ip_destroy_shm(&mgr, shm_name);
+        return 7;
+    }
+
+    char exe_path[MAX_PATH];
+    DWORD len = GetModuleFileNameA(NULL, exe_path, MAX_PATH);
+    if (len == 0) {
+        fprintf(stderr, "parent: GetModuleFileNameA failed\n");
+        free(pinfo);
+        spm_ip_destroy_shm(&mgr, shm_name);
+        return 8;
+    }
+
+    STARTUPINFOA si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+
+    int idx = 0;
+    /* spawn producers */
+    for (int i = 0; i < producers; ++i) {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "\"%s\" prod %s %d %d", exe_path, shm_name, iterations, i);
+        ZeroMemory(&pinfo[idx], sizeof(PROCESS_INFORMATION));
+        BOOL created = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pinfo[idx]);
+        if (!created) {
+            /* fallback: try using exe_path as application name and cmd args separately */
+            char args[256];
+            snprintf(args, sizeof(args), "prod %s %d %d", shm_name, iterations, i);
+            created = CreateProcessA(exe_path, args, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pinfo[idx]);
+        }
+        if (!created) {
+            fprintf(stderr, "parent: CreateProcess failed for producer %d (err=%lu)\n", i, GetLastError());
+            /* terminate already started children */
+            for (int j = 0; j < idx; ++j) {
+                TerminateProcess(pinfo[j].hProcess, 1);
+                CloseHandle(pinfo[j].hProcess);
+                CloseHandle(pinfo[j].hThread);
+            }
+            free(pinfo);
+            spm_ip_destroy_shm(&mgr, shm_name);
+            return 9;
+        }
+        idx++;
+    }
+
+    /* spawn consumers */
+    for (int i = 0; i < consumers; ++i) {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "\"%s\" cons %s %d %d", exe_path, shm_name, iterations, i);
+        ZeroMemory(&pinfo[idx], sizeof(PROCESS_INFORMATION));
+        BOOL created = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pinfo[idx]);
+        if (!created) {
+            char args[256];
+            snprintf(args, sizeof(args), "cons %s %d %d", shm_name, iterations, i);
+            created = CreateProcessA(exe_path, args, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pinfo[idx]);
+        }
+        if (!created) {
+            fprintf(stderr, "parent: CreateProcess failed for consumer %d (err=%lu)\n", i, GetLastError());
+            for (int j = 0; j < idx; ++j) {
+                TerminateProcess(pinfo[j].hProcess, 1);
+                CloseHandle(pinfo[j].hProcess);
+                CloseHandle(pinfo[j].hThread);
+            }
+            free(pinfo);
+            spm_ip_destroy_shm(&mgr, shm_name);
+            return 10;
+        }
+        idx++;
+    }
+
+    /* wait for children */
+    for (int i = 0; i < total_children; ++i) {
+        WaitForSingleObject(pinfo[i].hProcess, INFINITE);
+        CloseHandle(pinfo[i].hProcess);
+        CloseHandle(pinfo[i].hThread);
+    }
+    free(pinfo);
 #else
     pid_t pids[256];
     int total_children = 0;

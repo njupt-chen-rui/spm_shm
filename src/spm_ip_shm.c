@@ -507,6 +507,48 @@ static bool validate_metadata(struct spm_ip_metadata_header* m) {
 #define SPM_IP_SYNC_TYPE_COND      3  /* 条件变量类型 */
 
 static spm_ip_error_t find_sync_object_by_name(spm_ip_shm_mgr_t* mgr, const char* name, struct spm_ip_sync_object_entry** entry_out, spm_ip_shm_offset_t* entry_off_out);
+/* Locked variant: scans the sync-object registry while the caller holds the
+ * global lock. This uses direct (non-atomic) accesses because the global lock
+ * serializes concurrent writers/readers in this path.
+ */
+static spm_ip_error_t find_sync_object_by_name_locked(spm_ip_shm_mgr_t* mgr, const char* name, struct spm_ip_sync_object_entry** entry_out, spm_ip_shm_offset_t* entry_off_out) {
+    if (!mgr || !mgr->metadata || !name || !entry_out) return SPM_IP_FAILED;
+    struct spm_ip_metadata_header* m = mgr->metadata;
+    uint8_t* base = (uint8_t*)mgr->base_address;
+
+    uint32_t used = m->sync_obj_count;
+    uint32_t pos = 0;
+
+    fprintf(stderr, "find_sync_object_by_name_locked: name='%s' sync_obj_offset=%llu sync_obj_count=%u sync_obj_capacity=%u\n",
+            name, (unsigned long long)m->sync_obj_offset, (unsigned)used, (unsigned)m->sync_obj_capacity);
+
+    while (pos + sizeof(struct spm_ip_sync_object_entry) <= used) {
+        struct spm_ip_sync_object_entry* e = (struct spm_ip_sync_object_entry*)(base + m->sync_obj_offset + pos);
+        uint32_t nl = e->name_length;
+
+        if (pos + sizeof(struct spm_ip_sync_object_entry) + nl + 1 > used) {
+            /* Truncated entry under lock indicates corruption; bail out. */
+            fprintf(stderr, "find_sync_object_by_name_locked: truncated entry at pos=%u (nl=%u) used=%u\n", pos, nl, used);
+            return SPM_IP_FAILED;
+        }
+
+        char* nbuf = (char*)(e + 1);
+        fprintf(stderr, "find_sync_object_by_name_locked: entry pos=%u name='%s' type=%u object_offset=%llu\n",
+                pos, nbuf, (unsigned)e->type, (unsigned long long)e->object_offset);
+
+        if (nl == strlen(name) && memcmp(nbuf, name, nl) == 0) {
+            if (entry_off_out) *entry_off_out = (spm_ip_shm_offset_t)(m->sync_obj_offset + pos);
+            *entry_out = e;
+            fprintf(stderr, "find_sync_object_by_name_locked: matched name='%s' at pos=%u (object_offset=%llu)\n",
+                    name, pos, (unsigned long long)e->object_offset);
+            return SPM_IP_SUCCESS;
+        }
+
+        pos += (uint32_t)(sizeof(struct spm_ip_sync_object_entry) + nl + 1);
+    }
+
+    return SPM_IP_FAILED;
+}
 /* 注册同步对象函数
  * 将同步对象注册到同步对象注册表中
  * 参数：
@@ -523,50 +565,203 @@ static spm_ip_error_t register_sync_object(spm_ip_shm_mgr_t* mgr, uint32_t type,
     uint32_t nl = (uint32_t)strlen(name);
     uint32_t entry_size = (uint32_t)(sizeof(struct spm_ip_sync_object_entry) + nl + 1);
 
-    /* 如果此名称的条目已存在，并且 object_offset 为零，则更新它。
-     * 这处理了先前运行或创建者插入了一个 object_offset == 0 的占位符条目的情况；
-     * 在这种情况下，更新条目以便其他进程中的查找者可以看到实际的对象偏移量。
+    /* Diagnostic: snapshot of metadata at creator side */
+    {
+        uint32_t sc = atomic_load((atomic_uint*)&m->sync_obj_count);
+        uint32_t cs = atomic_load((atomic_uint*)&m->checksum);
+        fprintf(stderr, "register_sync_object: entering name='%s' sync_obj_offset=%llu sync_obj_count=%u checksum=%u sync_obj_capacity=%u\n",
+                name, (unsigned long long)m->sync_obj_offset, (unsigned)sc, (unsigned)cs, (unsigned)m->sync_obj_capacity);
+    }
+
+    /* Protect registry updates with the global lock to avoid races between
+     * concurrent creators and discoverers. We acquire the lock for the duration
+     * of the registration operation to keep the registry consistent.
      */
+    acquire_global_lock(mgr);
+
+    /* Re-check for an existing entry while holding the lock to avoid races. */
     struct spm_ip_sync_object_entry* existing = NULL;
     spm_ip_shm_offset_t existing_off = 0;
-    if (find_sync_object_by_name(mgr, name, &existing, &existing_off) == SPM_IP_SUCCESS) {
+    /* We are holding the global lock here in register_sync_object; call the
+     * locked variant to avoid deadlock (find_sync_object_by_name may acquire the
+     * global lock on Windows). The locked variant performs a direct scan
+     * assuming the caller already holds the global lock.
+     */
+    if (find_sync_object_by_name_locked(mgr, name, &existing, &existing_off) == SPM_IP_SUCCESS) {
+        /* If an entry with the same name exists, handle three cases:
+         *  - same type: attempt to update object_offset if it was zero (lazy publish)
+         *  - type == 0 (invalidated): try to reuse this exact slot immediately if it fits
+         *  - different non-zero type: name collision -> fail
+         */
         if (existing->type == type) {
             if (existing->object_offset == 0 && object_offset != 0) {
                 existing->object_offset = object_offset;
-                m->checksum = calculate_metadata_checksum(m);
+                /* update checksum atomically to ensure cross-process visibility ordering */
+                uint32_t new_checksum = calculate_metadata_checksum(m);
+                atomic_store((atomic_uint*)&m->checksum, new_checksum);
+#ifdef _WIN32
+                /* Ensure registry update is visible to other processes mapping the file.
+                   Flush the updated entry and the metadata header so other mappers observe
+                   the change promptly. */
+                {
+                    size_t entry_size = (size_t)(sizeof(struct spm_ip_sync_object_entry) + existing->name_length + 1);
+                    FlushViewOfFile((LPCVOID)existing, (SIZE_T)entry_size);
+                    FlushViewOfFile((LPCVOID)m, (SIZE_T)sizeof(*m));
+                }
+#endif
                 fprintf(stderr, "register_sync_object: updated existing entry for name='%s' object_offset=%llu at off=%llu\n",
                         name, (unsigned long long)object_offset, (unsigned long long)existing_off);
+                release_global_lock(mgr);
                 return SPM_IP_SUCCESS;
             } else {
                 /* 条目已存在且具有非零 object_offset；无需操作。 */
                 fprintf(stderr, "register_sync_object: entry already exists for name='%s' object_offset=%llu (no-op)\n",
                         name, (unsigned long long)existing->object_offset);
+                release_global_lock(mgr);
                 return SPM_IP_FAILED;
             }
+        } else if (existing->type == 0) {
+            /* Found an invalidated slot with the same name.
+             * Try to reuse this slot in-place if its allocated size is large enough.
+             */
+            /* Compute position and old slot size (defensive). existing_off is absolute offset (m->sync_obj_offset + pos) */
+            uint8_t* base = (uint8_t*)mgr->base_address;
+            uint32_t pos = 0;
+            if (existing_off >= m->sync_obj_offset) {
+                pos = (uint32_t)(existing_off - m->sync_obj_offset);
+            }
+            uint32_t old_nl = existing->name_length;
+            uint32_t old_size = (uint32_t)(sizeof(struct spm_ip_sync_object_entry) + old_nl + 1);
+            fprintf(stderr, "register_sync_object: found invalidated slot for name='%s' at off=%llu pos=%u old_size=%u entry_size=%u, attempting immediate reuse\n",
+                    name, (unsigned long long)existing_off, pos, old_size, entry_size);
+            if (old_size >= entry_size) {
+                /* Reuse this slot in-place */
+                existing->type = type;
+                existing->name_length = nl;
+                existing->object_offset = object_offset;
+                char* nbuf = (char*)(existing + 1);
+                memcpy(nbuf, name, nl);
+                nbuf[nl] = '\0';
+#ifdef _WIN32
+                FlushViewOfFile((LPCVOID)existing, (SIZE_T)entry_size);
+#endif
+                uint32_t new_checksum = calculate_metadata_checksum(m);
+                atomic_store((atomic_uint*)&m->checksum, new_checksum);
+#ifdef _WIN32
+                /* Ensure metadata header is also flushed so other processes see the updated checksum/count */
+                FlushViewOfFile((LPCVOID)m, (SIZE_T)sizeof(*m));
+#endif
+                fprintf(stderr, "register_sync_object: reused existing invalidated slot at pos=%u for name='%s' object_offset=%llu (old_slot_size=%u)\n",
+                        pos, name, (unsigned long long)object_offset, old_size);
+                release_global_lock(mgr);
+                return SPM_IP_SUCCESS;
+            } else {
+                /* Not large enough; fall through to scan other invalidated slots. */
+                fprintf(stderr, "register_sync_object: invalidated slot too small (old_size=%u < entry_size=%u), will search other slots\n",
+                        old_size, entry_size);
+            }
         } else {
-            /* 名称存在但类型不同：视为失败以避免冲突 */
+            /* 名称存在且为不同的非零类型：视为冲突并失败 */
             fprintf(stderr, "register_sync_object: name collision for '%s' existing_type=%u requested_type=%u\n",
                     name, (unsigned)existing->type, (unsigned)type);
+            release_global_lock(mgr);
             return SPM_IP_FAILED;
         }
     }
 
-    if (entry_size > m->sync_obj_capacity) return SPM_IP_FAILED;
-    if (m->sync_obj_count + entry_size > m->sync_obj_capacity) return SPM_IP_FAILED;
-    uint8_t* base = (uint8_t*)mgr->base_address;
-    uint8_t* dest = base + m->sync_obj_offset + m->sync_obj_count;
-    struct spm_ip_sync_object_entry* e = (struct spm_ip_sync_object_entry*)dest;
-    e->type = type;
-    e->name_length = nl;
-    e->object_offset = object_offset;
-    char* nbuf = (char*)(e + 1);
-    memcpy(nbuf, name, nl);
-    nbuf[nl] = '\0';
-    m->sync_obj_count += entry_size;
-    m->checksum = calculate_metadata_checksum(m);
-    /* 调试：记录注册表插入以便在多进程测试中更容易诊断 */
-    fprintf(stderr, "register_sync_object: type=%u name='%s' object_offset=%llu sync_obj_count=%u\n",
-            (unsigned)type, name, (unsigned long long)e->object_offset, (unsigned)m->sync_obj_count);
+    /* Quick reject if single-entry size exceeds total capacity */
+    if (entry_size > m->sync_obj_capacity) { release_global_lock(mgr); return SPM_IP_FAILED; }
+
+    /* Try to find an invalidated (type==0) entry that can be reused.
+     * We only reuse an existing slot if its existing size >= required entry_size.
+     * Reuse leaves m->sync_obj_count unchanged.
+     */
+    {
+        uint8_t* base = (uint8_t*)mgr->base_address;
+        uint32_t used = m->sync_obj_count;
+        uint32_t pos = 0;
+        while (pos + sizeof(struct spm_ip_sync_object_entry) <= used) {
+            struct spm_ip_sync_object_entry* e = (struct spm_ip_sync_object_entry*)(base + m->sync_obj_offset + pos);
+            uint32_t old_nl = e->name_length;
+            uint32_t old_size = (uint32_t)(sizeof(struct spm_ip_sync_object_entry) + old_nl + 1);
+            if (pos + old_size > used) {
+                /* truncated/corrupted entry under lock: bail out of reuse scan */
+                break;
+            }
+            /* Detailed debug: log each candidate found during reuse scan */
+            fprintf(stderr, "register_sync_object: reuse-scan candidate pos=%u type=%u old_nl=%u old_size=%u entry_size=%u nl=%u\n",
+                    pos, (unsigned)e->type, old_nl, old_size, entry_size, nl);
+            if (e->type == 0) {
+                if (old_size >= entry_size) {
+                    fprintf(stderr, "register_sync_object: reuse-scan decision=REUSE pos=%u old_size=%u >= entry_size=%u\n",
+                            pos, old_size, entry_size);
+                    /* Reuse this slot in-place */
+                    e->type = type;
+                    e->name_length = nl;
+                    e->object_offset = object_offset;
+                    char* nbuf = (char*)(e + 1);
+                    memcpy(nbuf, name, nl);
+                    nbuf[nl] = '\0';
+#ifdef _WIN32
+                    FlushViewOfFile((LPCVOID)e, (SIZE_T)entry_size);
+#endif
+                    /* update checksum to publish change */
+                    uint32_t new_checksum = calculate_metadata_checksum(m);
+                    atomic_store((atomic_uint*)&m->checksum, new_checksum);
+#ifdef _WIN32
+                    /* Ensure metadata header is also flushed so other processes see the updated checksum/count */
+                    FlushViewOfFile((LPCVOID)m, (SIZE_T)sizeof(*m));
+#endif
+                    fprintf(stderr, "register_sync_object: reused slot at pos=%u for name='%s' object_offset=%llu (old_slot_size=%u)\n",
+                            pos, name, (unsigned long long)object_offset, old_size);
+                    release_global_lock(mgr);
+                    return SPM_IP_SUCCESS;
+                } else {
+                    fprintf(stderr, "register_sync_object: reuse-scan decision=TOO_SMALL pos=%u old_size=%u < entry_size=%u\n",
+                            pos, old_size, entry_size);
+                }
+            } else {
+                fprintf(stderr, "register_sync_object: reuse-scan decision=SKIP_NONZERO pos=%u type=%u\n",
+                        pos, (unsigned)e->type);
+            }
+            pos += old_size;
+        }
+    }
+
+    /* No reusable slot found; check overall capacity for append */
+    if (m->sync_obj_count + entry_size > m->sync_obj_capacity) { release_global_lock(mgr); return SPM_IP_FAILED; }
+
+    /* Append new entry at the end of used region */
+    {
+        uint8_t* base = (uint8_t*)mgr->base_address;
+        uint8_t* dest = base + m->sync_obj_offset + m->sync_obj_count;
+        struct spm_ip_sync_object_entry* e = (struct spm_ip_sync_object_entry*)dest;
+        e->type = type;
+        e->name_length = nl;
+        e->object_offset = object_offset;
+        char* nbuf = (char*)(e + 1);
+        memcpy(nbuf, name, nl);
+        nbuf[nl] = '\0';
+
+#ifdef _WIN32
+        FlushViewOfFile((LPCVOID)dest, (SIZE_T)entry_size);
+#endif
+
+        uint32_t new_count = atomic_load((atomic_uint*)&m->sync_obj_count) + entry_size;
+        atomic_store((atomic_uint*)&m->sync_obj_count, new_count);
+
+        uint32_t new_checksum = calculate_metadata_checksum(m);
+        atomic_store((atomic_uint*)&m->checksum, new_checksum);
+#ifdef _WIN32
+        /* Flush metadata header so other processes observe both the new count and checksum. */
+        FlushViewOfFile((LPCVOID)m, (SIZE_T)sizeof(*m));
+#endif
+
+        fprintf(stderr, "register_sync_object: type=%u name='%s' object_offset=%llu sync_obj_count=%u\n",
+                (unsigned)type, name, (unsigned long long)e->object_offset, (unsigned)new_count);
+    }
+
+    release_global_lock(mgr);
     return SPM_IP_SUCCESS;
 }
 
@@ -581,36 +776,73 @@ static spm_ip_error_t register_sync_object(spm_ip_shm_mgr_t* mgr, uint32_t type,
  *   成功返回 SPM_IP_SUCCESS，失败返回 SPM_IP_FAILED
  */
 static spm_ip_error_t find_sync_object_by_name(spm_ip_shm_mgr_t* mgr, const char* name, struct spm_ip_sync_object_entry** entry_out, spm_ip_shm_offset_t* entry_off_out) {
+    /* Robust scan with lightweight consistency checks:
+     * - We avoid requiring the global lock here to keep lookups fast.
+     * - If the registry is being modified concurrently we detect this by observing
+     *   the metadata checksum changing during the scan and retry a bounded number of times.
+     */
     if (!mgr || !mgr->metadata || !name || !entry_out) return SPM_IP_FAILED;
     struct spm_ip_metadata_header* m = mgr->metadata;
     uint8_t* base = (uint8_t*)mgr->base_address;
-    uint32_t used = m->sync_obj_count;
-    uint32_t pos = 0;
 
-    /* 调试：打印注册表摘要以便诊断 */
-    fprintf(stderr, "find_sync_object_by_name: name='%s' sync_obj_offset=%llu sync_obj_count=%u sync_obj_capacity=%u\n",
-            name, (unsigned long long)m->sync_obj_offset, (unsigned)m->sync_obj_count, (unsigned)m->sync_obj_capacity);
+    /* Debug: print summary to help diagnose races (use atomic loads for volatile fields) */
+    {
+        uint32_t current_count = atomic_load((atomic_uint*)&m->sync_obj_count);
+        uint32_t current_checksum = atomic_load((atomic_uint*)&m->checksum);
+        fprintf(stderr, "find_sync_object_by_name: entering name='%s' sync_obj_offset=%llu sync_obj_count=%u checksum=%u sync_obj_capacity=%u\n",
+                name, (unsigned long long)m->sync_obj_offset, (unsigned)current_count, (unsigned)current_checksum, (unsigned)m->sync_obj_capacity);
+    }
 
-    while (pos + sizeof(struct spm_ip_sync_object_entry) <= used) {
-        struct spm_ip_sync_object_entry* e = (struct spm_ip_sync_object_entry*)(base + m->sync_obj_offset + pos);
-        uint32_t nl = e->name_length;
-        if (pos + sizeof(struct spm_ip_sync_object_entry) + nl + 1 > used) {
-            fprintf(stderr, "find_sync_object_by_name: truncated entry at pos=%u (nl=%u) used=%u\n", pos, nl, used);
+    /* Retry loop: if metadata changes while scanning, try again a few times. */
+    const int MAX_ATTEMPTS = 10;
+    for (int attempt = 0; attempt < MAX_ATTEMPTS; ++attempt) {
+        uint32_t snapshot_checksum = atomic_load((atomic_uint*)&m->checksum);
+        uint32_t used = atomic_load((atomic_uint*)&m->sync_obj_count);
+        uint32_t pos = 0;
+        uint64_t _find_time = current_time_ms();
+        fprintf(stderr, "find_sync_object_by_name: attempt=%d time=%llu snapshot_checksum=%u sync_obj_count=%u sync_obj_capacity=%u\n",
+                attempt, (unsigned long long)_find_time, (unsigned)snapshot_checksum, (unsigned)used, (unsigned)m->sync_obj_capacity);
+
+        while (pos + sizeof(struct spm_ip_sync_object_entry) <= used) {
+            struct spm_ip_sync_object_entry* e = (struct spm_ip_sync_object_entry*)(base + m->sync_obj_offset + pos);
+            uint32_t nl = e->name_length;
+
+            if (pos + sizeof(struct spm_ip_sync_object_entry) + nl + 1 > used) {
+                /* Truncated entry -- likely a concurrent writer; stop this pass and retry. */
+                fprintf(stderr, "find_sync_object_by_name: truncated entry at pos=%u (nl=%u) used=%u (attempt=%d)\n",
+                        pos, nl, used, attempt);
+                break;
+            }
+
+            char* nbuf = (char*)(e + 1);
+            fprintf(stderr, "find_sync_object_by_name: entry pos=%u name='%s' type=%u object_offset=%llu (attempt=%d)\n",
+                    pos, nbuf, (unsigned)e->type, (unsigned long long)e->object_offset, attempt);
+
+            if (nl == strlen(name) && memcmp(nbuf, name, nl) == 0) {
+                if (entry_off_out) *entry_off_out = (spm_ip_shm_offset_t)(m->sync_obj_offset + pos);
+                *entry_out = e;
+                fprintf(stderr, "find_sync_object_by_name: matched name='%s' at pos=%u (object_offset=%llu) (attempt=%d)\n",
+                        name, pos, (unsigned long long)e->object_offset, attempt);
+                return SPM_IP_SUCCESS;
+            }
+
+            pos += (uint32_t)(sizeof(struct spm_ip_sync_object_entry) + nl + 1);
+        }
+
+        /* If metadata checksum did not change during scan, result is stable; stop retrying. */
+        if (snapshot_checksum == m->checksum) {
             break;
         }
-        char* nbuf = (char*)(e + 1);
-        fprintf(stderr, "find_sync_object_by_name: entry pos=%u name='%s' type=%u object_offset=%llu\n",
-                pos, nbuf, (unsigned)e->type, (unsigned long long)e->object_offset);
 
-        if (nl == strlen(name) && memcmp(nbuf, name, nl) == 0) {
-            if (entry_off_out) *entry_off_out = (spm_ip_shm_offset_t)(m->sync_obj_offset + pos);
-            *entry_out = e;
-            fprintf(stderr, "find_sync_object_by_name: matched name='%s' at pos=%u (object_offset=%llu)\n",
-                    name, pos, (unsigned long long)e->object_offset);
-            return SPM_IP_SUCCESS;
-        }
-        pos += (uint32_t)(sizeof(struct spm_ip_sync_object_entry) + nl + 1);
+        /* Otherwise a concurrent modification occurred; retry after a short pause to reduce contention. */
+#ifdef _WIN32
+        Sleep(1);
+#else
+        struct timespec ts = {0, 1000000}; /* 1ms */
+        nanosleep(&ts, NULL);
+#endif
     }
+
     fprintf(stderr, "find_sync_object_by_name: not found name='%s'\n", name);
     return SPM_IP_FAILED;
 }
@@ -657,18 +889,30 @@ static void initialize_metadata(struct spm_ip_metadata_header* m, size_t total_s
     if (m->data_offset > m->name_index_offset) reserved_region = (uint32_t)(m->data_offset - m->name_index_offset);
     else reserved_region = 0;
 
-    const uint32_t preferred_sync_capacity = 512; /* 如果可用，为同步注册表保留的字节数 */
+    /* Compute desired registry capacity to support a reasonable number of short names
+     * (e.g. 512 entries). Each registry entry is:
+     *   sizeof(struct spm_ip_sync_object_entry) + name_length + 1
+     * We choose a conservative average entry size to cover typical short names and alignment.
+     */
+    const uint32_t desired_entries = 512;
+    const uint32_t avg_entry_size = 40; /* conservative average (bytes) per registry entry */
+    const uint32_t preferred_sync_capacity = desired_entries * avg_entry_size; /* ~20KB for 512 entries */
 
     if (reserved_region > preferred_sync_capacity + (uint32_t)sizeof(struct spm_ip_hash_bucket)) {
-        /* 为同步注册表保留 preferred_sync_capacity，其余用于名称索引 */
+        /* If we have enough reserved space, satisfy the preferred capacity and use the rest for name index. */
         m->sync_obj_capacity = preferred_sync_capacity;
         m->name_index_size = reserved_region - m->sync_obj_capacity;
-    } else if (reserved_region >= 16) {
-        /* 不足以满足首选，为同步注册表保留区域的 1/8 */
-        m->sync_obj_capacity = reserved_region / 8;
+    } else if (reserved_region >= 64) {
+        /* Not enough for preferred capacity: give a larger fraction of the reserved region
+         * to the sync registry than before (use 1/3) so small reserved areas are less likely
+         * to starve the registry. The remainder is used for the name index.
+         */
+        m->sync_obj_capacity = reserved_region / 3;
         m->name_index_size = reserved_region - m->sync_obj_capacity;
     } else {
-        /* 非常小的保留区域：全部用于名称索引，同步容量设为 0 */
+        /* Very small reserved region: allocate all to name index, registry capacity will be set
+         * later based on available bytes before data_offset (see below).
+         */
         m->sync_obj_capacity = 0;
         m->name_index_size = reserved_region;
     }
@@ -812,6 +1056,11 @@ SPM_IP_API spm_ip_error_t spm_ip_create_shm(spm_ip_shm_mgr_t** shm_mgr, const ch
 #endif
     struct spm_ip_metadata_header* metadata = (struct spm_ip_metadata_header*)ptr;
     initialize_metadata(metadata, aligned);
+#ifdef _WIN32
+    /* Ensure freshly initialized metadata is visible to other processes that
+       will MapViewOfFile after we return (important before spawning child). */
+    FlushViewOfFile((LPCVOID)metadata, (SIZE_T)sizeof(*metadata));
+#endif
     spm_ip_shm_mgr_t* mgr = malloc(sizeof(*mgr));
     if (!mgr) {
 #ifdef _WIN32
@@ -852,6 +1101,15 @@ SPM_IP_API spm_ip_error_t spm_ip_open_shm(spm_ip_shm_mgr_t** shm_mgr, const char
     ptr = MapViewOfFile(h, FILE_MAP_ALL_ACCESS,0,0,total);
     if (!ptr) { CloseHandle(h); return SPM_IP_FAILED; }
     struct spm_ip_metadata_header* metadata = (struct spm_ip_metadata_header*)ptr;
+#ifdef _WIN32
+    /* Diagnostic: print metadata observed by the process that opened the mapping */
+    {
+        uint32_t sc = atomic_load((atomic_uint*)&metadata->sync_obj_count);
+        uint32_t cs = atomic_load((atomic_uint*)&metadata->checksum);
+        fprintf(stderr, "spm_ip_open_shm: mapped metadata sync_obj_offset=%llu sync_obj_count=%u checksum=%u sync_obj_capacity=%u\n",
+                (unsigned long long)metadata->sync_obj_offset, (unsigned)sc, (unsigned)cs, (unsigned)metadata->sync_obj_capacity);
+    }
+#endif
 #else
     char norm_name[SPM_IP_MAX_NAME_LEN+1];
     if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
@@ -1268,6 +1526,12 @@ SPM_IP_API spm_ip_error_t spm_ip_named_mutex_create(spm_ip_shm_mgr_t* shm_mgr, c
     if (register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_MUTEX, name, m->name_offset) != SPM_IP_SUCCESS) {
         /* registration failed, but mutex object still valid; continue */
     }
+#ifdef _WIN32
+    /* Ensure registry/metadata are flushed so a child process that MapViewOfFile
+       immediately after CreateProcess sees the registered entry. Flush the header
+       + reserved region (data_offset) which covers the sync-object registry. */
+    FlushViewOfFile((LPCVOID)shm_mgr->base_address, (SIZE_T)shm_mgr->metadata->data_offset);
+#endif
     *mutex = (spm_ip_mutex_t*)m;
     return SPM_IP_SUCCESS;
 }
@@ -1276,13 +1540,45 @@ SPM_IP_API spm_ip_error_t spm_ip_named_mutex_find(spm_ip_shm_mgr_t* shm_mgr, con
     if (!shm_mgr || !name || !mutex) return SPM_IP_FAILED;
     struct spm_ip_sync_object_entry* e = NULL;
     spm_ip_shm_offset_t eoff = 0;
-    if (find_sync_object_by_name(shm_mgr, name, &e, &eoff) == SPM_IP_SUCCESS) {
-        if (e->type == SPM_IP_SYNC_TYPE_MUTEX && e->object_offset != 0) {
-            void* p = offset_to_ptr(shm_mgr, (spm_ip_shm_offset_t)e->object_offset);
-            if (p) { *mutex = (spm_ip_mutex_t*)p; return SPM_IP_SUCCESS; }
+
+    /* Reader-side retry loop: on Windows there can be a short visibility delay
+     * after the creator publishes a registry entry (or performs lazy-publish).
+     * Retry for a bounded time waiting for the entry to appear or for the
+     * entry to gain a non-zero object_offset.
+     */
+    const int MAX_WAIT_MS = 50;
+    const int SLEEP_MS = 1;
+    int waited = 0;
+    while (waited < MAX_WAIT_MS) {
+        {
+            uint64_t _t = current_time_ms();
+            uint32_t _cs = atomic_load((atomic_uint*)&shm_mgr->metadata->checksum);
+            uint32_t _sc = atomic_load((atomic_uint*)&shm_mgr->metadata->sync_obj_count);
+            fprintf(stderr, "spm_ip_named_mutex_find: waited=%dms time=%llu checksum=%u sync_obj_count=%u\n",
+                    waited, (unsigned long long)_t, (unsigned)_cs, (unsigned)_sc);
         }
+        if (find_sync_object_by_name(shm_mgr, name, &e, &eoff) == SPM_IP_SUCCESS) {
+            if (e->type == SPM_IP_SYNC_TYPE_MUTEX && e->object_offset != 0) {
+                void* p = offset_to_ptr(shm_mgr, (spm_ip_shm_offset_t)e->object_offset);
+                if (p) { *mutex = (spm_ip_mutex_t*)p; return SPM_IP_SUCCESS; }
+            }
+            /* Found an entry but object_offset==0 (lazy publish) or not usable yet.
+             * Fall through to wait+retry.
+             */
+        }
+        /* Sleep briefly and retry */
+#ifdef _WIN32
+        Sleep(SLEEP_MS);
+#else
+        {
+            struct timespec ts = {0, SLEEP_MS * 1000000};
+            nanosleep(&ts, NULL);
+        }
+#endif
+        waited += SLEEP_MS;
     }
-    /* fallback: not found in registry */
+
+    /* fallback: not found or not ready in time */
     return SPM_IP_FAILED;
 }
 /* 销毁命名互斥量/信号量/条件变量实现
@@ -1294,13 +1590,101 @@ SPM_IP_API spm_ip_error_t spm_ip_named_mutex_find(spm_ip_shm_mgr_t* shm_mgr, con
  *    同时将注册表条目标记为无效以避免后续查找命中。
  */
 
-/* Helper: mark registry entry invalid under global lock (updates metadata checksum) */
+/* Helper: mark registry entry invalid under global lock (updates metadata checksum)
+ * Extended behavior:
+ *  - Marks the entry invalid (type=0, object_offset=0).
+ *  - If the invalidated entry is at the tail of the registry, reclaim trailing
+ *    invalidated entries by shrinking sync_obj_count so space becomes available
+ *    for future appends. This compaction only runs while holding the global lock.
+ */
 static void invalidate_sync_object_entry(spm_ip_shm_mgr_t* mgr, struct spm_ip_sync_object_entry* e) {
     if (!mgr || !mgr->metadata || !e) return;
-    /* caller must hold global lock when calling; but we also allow call without lock for safety */
+    struct spm_ip_metadata_header* m = mgr->metadata;
+    uint8_t* base = (uint8_t*)mgr->base_address;
+
+    /* Mark entry invalid */
     e->type = 0;
     e->object_offset = 0;
-    mgr->metadata->checksum = calculate_metadata_checksum(mgr->metadata);
+
+    /* Attempt to reclaim trailing invalidated entries if caller holds the global lock.
+     * We detect the tail by scanning entries and comparing positions. This is best-effort
+     * compaction to make space available without a full registry rebuild.
+     */
+    uint32_t used = m->sync_obj_count;
+    if (used == 0) {
+        /* nothing to do */
+        m->checksum = calculate_metadata_checksum(m);
+        return;
+    }
+
+    /* Compute position of this entry relative to sync_obj_offset (defensive) */
+    uintptr_t eaddr = (uintptr_t)e;
+    uintptr_t base_addr = (uintptr_t)base;
+    if (eaddr < base_addr + m->sync_obj_offset || eaddr >= base_addr + m->sync_obj_offset + used) {
+        /* entry pointer not within registry region (defensive) */
+        m->checksum = calculate_metadata_checksum(m);
+        return;
+    }
+    uint32_t pos = (uint32_t)(eaddr - (base_addr + m->sync_obj_offset));
+
+    /* If this entry is not at or before the tail, still update checksum and return.
+     * Otherwise loop to remove trailing invalidated entries.
+     */
+    /* Helper to find the last entry start position given used bytes */
+    /* We'll implement inline: scan from 0 to used to locate last entry start */
+    uint32_t scan_pos = 0;
+    uint32_t last_pos = 0;
+    while (scan_pos + sizeof(struct spm_ip_sync_object_entry) <= used) {
+        struct spm_ip_sync_object_entry* ce = (struct spm_ip_sync_object_entry*)(base + m->sync_obj_offset + scan_pos);
+        uint32_t cnl = ce->name_length;
+        uint32_t csize = (uint32_t)(sizeof(struct spm_ip_sync_object_entry) + cnl + 1);
+        if (scan_pos + csize > used) break; /* truncated */
+        last_pos = scan_pos;
+        scan_pos += csize;
+    }
+
+    /* If our invalidated entry isn't at the tail, just update checksum and return.
+     * If it is at tail (pos == last_pos), attempt to shrink used by trimming consecutive
+     * trailing entries that are invalid (type == 0).
+     */
+    if (pos != last_pos) {
+        m->checksum = calculate_metadata_checksum(m);
+        return;
+    }
+
+    /* Trim trailing invalidated entries */
+    while (used > 0) {
+        /* find last entry (re-scan to be safe) */
+        uint32_t p = 0;
+        uint32_t lp = 0;
+        while (p + sizeof(struct spm_ip_sync_object_entry) <= used) {
+            struct spm_ip_sync_object_entry* ce = (struct spm_ip_sync_object_entry*)(base + m->sync_obj_offset + p);
+            uint32_t cnl = ce->name_length;
+            uint32_t csize = (uint32_t)(sizeof(struct spm_ip_sync_object_entry) + cnl + 1);
+            if (p + csize > used) break;
+            lp = p;
+            p += csize;
+        }
+        if (lp + sizeof(struct spm_ip_sync_object_entry) > used) break; /* nothing valid */
+        struct spm_ip_sync_object_entry* le = (struct spm_ip_sync_object_entry*)(base + m->sync_obj_offset + lp);
+        uint32_t lnl = le->name_length;
+        uint32_t lsize = (uint32_t)(sizeof(struct spm_ip_sync_object_entry) + lnl + 1);
+        /* If last entry is invalid (type==0), drop it */
+        if (le->type == 0) {
+            used -= lsize;
+            /* continue to next trailing entry */
+        } else {
+            break;
+        }
+    }
+
+    /* Commit reclaimed size if changed */
+    if (used != m->sync_obj_count) {
+        m->sync_obj_count = used;
+        fprintf(stderr, "invalidate_sync_object_entry: reclaimed trailing registry bytes, new sync_obj_count=%u\n", used);
+    }
+
+    m->checksum = calculate_metadata_checksum(m);
 }
 
 /* Mutex destroy */
@@ -1564,6 +1948,10 @@ SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_create(spm_ip_shm_mgr_t* shm_mg
     struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->handle = h; s->name_offset=0;
     /* register name in registry (object_offset unused for OS semaphores) */
     register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_SEMAPHORE, name, 0);
+#ifdef _WIN32
+    /* Ensure registry/metadata flushed so other processes can discover this entry */
+    FlushViewOfFile((LPCVOID)shm_mgr->base_address, (SIZE_T)shm_mgr->metadata->data_offset);
+#endif
     *semaphore = (spm_ip_semaphore_t*)s;
     return SPM_IP_SUCCESS;
 #else
@@ -1646,59 +2034,83 @@ SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_create(spm_ip_shm_mgr_t* shm_mg
 
 SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_find(spm_ip_shm_mgr_t* shm_mgr, const char* name, spm_ip_semaphore_t** semaphore) {
     if (!shm_mgr || !name || !semaphore) return SPM_IP_FAILED;
-    /* consult registry first */
     struct spm_ip_sync_object_entry* e = NULL;
-    if (find_sync_object_by_name(shm_mgr, name, &e, NULL) == SPM_IP_SUCCESS) {
-        fprintf(stderr, "named_semaphore_find: registry hit for name='%s' type=%u object_offset=%llu\n",
-                name, (unsigned)e->type, (unsigned long long)e->object_offset);
-        if (e->type == SPM_IP_SYNC_TYPE_SEMAPHORE) {
+
+    /* Retry loop to tolerate short visibility delays when a creator registers the semaphore. */
+    const int MAX_WAIT_MS = 50;
+    const int SLEEP_MS = 1;
+    int waited = 0;
+    while (waited < MAX_WAIT_MS) {
+        {
+            uint64_t _t = current_time_ms();
+            uint32_t _cs = atomic_load((atomic_uint*)&shm_mgr->metadata->checksum);
+            uint32_t _sc = atomic_load((atomic_uint*)&shm_mgr->metadata->sync_obj_count);
+            fprintf(stderr, "spm_ip_named_semaphore_find: waited=%dms time=%llu checksum=%u sync_obj_count=%u\n",
+                    waited, (unsigned long long)_t, (unsigned)_cs, (unsigned)_sc);
+        }
+        if (find_sync_object_by_name(shm_mgr, name, &e, NULL) == SPM_IP_SUCCESS) {
+            fprintf(stderr, "named_semaphore_find: registry hit for name='%s' type=%u object_offset=%llu\n",
+                    name, (unsigned)e->type, (unsigned long long)e->object_offset);
+            if (e->type == SPM_IP_SYNC_TYPE_SEMAPHORE) {
 #ifdef _WIN32
-            char norm_name[SPM_IP_MAX_NAME_LEN+1];
-            if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
-            HANDLE h = OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, FALSE, norm_name);
-            if (!h) return SPM_IP_FAILED;
-            struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->handle = h; s->name_offset=0;
-            *semaphore = (spm_ip_semaphore_t*)s;
-            return SPM_IP_SUCCESS;
-#else
-            if (e->object_offset != 0) {
-                /* Return pointer to the semaphore object stored in shared memory */
-                void* p = offset_to_ptr(shm_mgr, (spm_ip_shm_offset_t)e->object_offset);
-                if (!p) {
-                    fprintf(stderr, "named_semaphore_find: offset_to_ptr returned NULL for offset=%llu\n", (unsigned long long)e->object_offset);
-                    return SPM_IP_FAILED;
-                }
-                struct spm_ip_semaphore* s = (struct spm_ip_semaphore*)p;
-                fprintf(stderr, "named_semaphore_find: returning inline sem at %p (name_offset=%llu)\n", p, (unsigned long long)e->object_offset);
-                *semaphore = (spm_ip_semaphore_t*)p;
-                return SPM_IP_SUCCESS;
-            } else {
-                /* Registry entry present but object_offset==0: fall back to OS-named semaphore via sem_open */
                 char norm_name[SPM_IP_MAX_NAME_LEN+1];
                 if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
-                sem_t* sem = sem_open(norm_name, 0);
-                if (sem != SEM_FAILED) {
-                    struct spm_ip_semaphore* s = malloc(sizeof(*s));
-                    if (!s) {
-                        sem_close(sem);
+                HANDLE h = OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, FALSE, norm_name);
+                if (!h) return SPM_IP_FAILED;
+                struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->handle = h; s->name_offset=0;
+                *semaphore = (spm_ip_semaphore_t*)s;
+                return SPM_IP_SUCCESS;
+#else
+                if (e->object_offset != 0) {
+                    /* Return pointer to the semaphore object stored in shared memory */
+                    void* p = offset_to_ptr(shm_mgr, (spm_ip_shm_offset_t)e->object_offset);
+                    if (!p) {
+                        fprintf(stderr, "named_semaphore_find: offset_to_ptr returned NULL for offset=%llu\n", (unsigned long long)e->object_offset);
                         return SPM_IP_FAILED;
                     }
-                    s->sem_ptr = sem;
-                    s->name_offset = 0;
-                    fprintf(stderr, "named_semaphore_find: falling back to sem_open for name='%s', sem=%p\n", name, (void*)sem);
-                    *semaphore = (spm_ip_semaphore_t*)s;
+                    struct spm_ip_semaphore* s = (struct spm_ip_semaphore*)p;
+                    fprintf(stderr, "named_semaphore_find: returning inline sem at %p (name_offset=%llu)\n", p, (unsigned long long)e->object_offset);
+                    *semaphore = (spm_ip_semaphore_t*)p;
                     return SPM_IP_SUCCESS;
                 } else {
-                    fprintf(stderr, "named_semaphore_find: sem_open fallback failed for name='%s'\n", name);
-                    return SPM_IP_FAILED;
+                    /* Registry entry present but object_offset==0: fall back to OS-named semaphore via sem_open */
+                    char norm_name[SPM_IP_MAX_NAME_LEN+1];
+                    if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
+                    sem_t* sem = sem_open(norm_name, 0);
+                    if (sem != SEM_FAILED) {
+                        struct spm_ip_semaphore* s = malloc(sizeof(*s));
+                        if (!s) {
+                            sem_close(sem);
+                            return SPM_IP_FAILED;
+                        }
+                        s->sem_ptr = sem;
+                        s->name_offset = 0;
+                        fprintf(stderr, "named_semaphore_find: falling back to sem_open for name='%s', sem=%p\n", name, (void*)sem);
+                        *semaphore = (spm_ip_semaphore_t*)s;
+                        return SPM_IP_SUCCESS;
+                    } else {
+                        fprintf(stderr, "named_semaphore_find: sem_open fallback failed for name='%s'\n", name);
+                        return SPM_IP_FAILED;
+                    }
                 }
-            }
 #endif
+            }
+        } else {
+            fprintf(stderr, "named_semaphore_find: registry miss for name='%s' (attempt, waited=%dms)\n", name, waited);
         }
-    } else {
-        fprintf(stderr, "named_semaphore_find: registry miss for name='%s'\n", name);
+
+#ifdef _WIN32
+        Sleep(SLEEP_MS);
+#else
+        {
+            struct timespec ts = {0, SLEEP_MS * 1000000};
+            nanosleep(&ts, NULL);
+        }
+#endif
+        waited += SLEEP_MS;
     }
-    /* not found in registry or unsupported case */
+
+    /* not found in registry or unsupported case after waiting */
     return SPM_IP_FAILED;
 }
 
@@ -1811,9 +2223,25 @@ SPM_IP_API spm_ip_error_t spm_ip_named_condition_create(spm_ip_shm_mgr_t* shm_mg
     char norm_name[SPM_IP_MAX_NAME_LEN+1];
     if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
     HANDLE h = CreateEventA(NULL, TRUE, FALSE, norm_name);
-    if (!h) return SPM_IP_FAILED;
+    if (!h) {
+        DWORD gle = GetLastError();
+        fprintf(stderr, "spm_ip_named_condition_create: CreateEventA failed name='%s' GetLastError=%lu\n", name, (unsigned long)gle);
+        return SPM_IP_FAILED;
+    } else {
+        fprintf(stderr, "spm_ip_named_condition_create: CreateEventA succeeded handle=%p name='%s'\n", (void*)h, name);
+    }
     struct spm_ip_condition* c = malloc(sizeof(*c)); c->handle = h; c->name_offset=0;
     register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_COND, name, 0);
+#ifdef _WIN32
+    /* Ensure registry/metadata flushed before returning (helps CreateProcess + child open) */
+    if (!FlushViewOfFile((LPCVOID)shm_mgr->base_address, (SIZE_T)shm_mgr->metadata->data_offset)) {
+        DWORD gle = GetLastError();
+        fprintf(stderr, "spm_ip_named_condition_create: FlushViewOfFile failed GetLastError=%lu\n", (unsigned long)gle);
+    } else {
+        fprintf(stderr, "spm_ip_named_condition_create: FlushViewOfFile succeeded for metadata (data_offset=%llu)\n",
+                (unsigned long long)shm_mgr->metadata->data_offset);
+    }
+#endif
     *condition = (spm_ip_condition_t*)c; return SPM_IP_SUCCESS;
 #else
     /* POSIX: allocate condition object in shared memory so it can be discovered by other processes.
@@ -1889,46 +2317,66 @@ SPM_IP_API spm_ip_error_t spm_ip_named_condition_create(spm_ip_shm_mgr_t* shm_mg
 
 SPM_IP_API spm_ip_error_t spm_ip_named_condition_find(spm_ip_shm_mgr_t* shm_mgr, const char* name, spm_ip_condition_t** condition) {
     if (!shm_mgr || !name || !condition) return SPM_IP_FAILED;
-    /* consult registry first */
     struct spm_ip_sync_object_entry* e = NULL;
-    if (find_sync_object_by_name(shm_mgr, name, &e, NULL) == SPM_IP_SUCCESS) {
-        if (e->type == SPM_IP_SYNC_TYPE_COND) {
+
+    /* Retry loop to tolerate short visibility delays when a creator registers or lazy-publishes the condition. */
+    const int MAX_WAIT_MS = 50;
+    const int SLEEP_MS = 1;
+    int waited = 0;
+    while (waited < MAX_WAIT_MS) {
+        {
+            uint64_t _t = current_time_ms();
+            uint32_t _cs = atomic_load((atomic_uint*)&shm_mgr->metadata->checksum);
+            uint32_t _sc = atomic_load((atomic_uint*)&shm_mgr->metadata->sync_obj_count);
+            fprintf(stderr, "spm_ip_named_condition_find: waited=%dms time=%llu checksum=%u sync_obj_count=%u\n",
+                    waited, (unsigned long long)_t, (unsigned)_cs, (unsigned)_sc);
+        }
+        if (find_sync_object_by_name(shm_mgr, name, &e, NULL) == SPM_IP_SUCCESS) {
+            if (e->type == SPM_IP_SYNC_TYPE_COND) {
 #ifdef _WIN32
-            {
-                char norm_name[SPM_IP_MAX_NAME_LEN+1];
-                if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
-                HANDLE h = OpenEventA(EVENT_ALL_ACCESS, FALSE, norm_name);
-                if (!h) return SPM_IP_FAILED;
-                struct spm_ip_condition* c = malloc(sizeof(*c)); c->handle = h; c->name_offset=0;
-                *condition = (spm_ip_condition_t*)c; return SPM_IP_SUCCESS;
-            }
+                {
+                    char norm_name[SPM_IP_MAX_NAME_LEN+1];
+                    if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
+                    HANDLE h = OpenEventA(EVENT_ALL_ACCESS, FALSE, norm_name);
+                    if (!h) return SPM_IP_FAILED;
+                    struct spm_ip_condition* c = malloc(sizeof(*c)); c->handle = h; c->name_offset=0;
+                    *condition = (spm_ip_condition_t*)c; return SPM_IP_SUCCESS;
+                }
 #else
-            /* POSIX: if the registry contains a non-zero object_offset, return the
-             * pointer to the inline condition object stored in shared memory.
-             * This allows discovery when the creator registered the inline object.
-             */
-            if (e->object_offset != 0) {
-                void* p = offset_to_ptr(shm_mgr, (spm_ip_shm_offset_t)e->object_offset);
-                if (!p) {
-                    fprintf(stderr, "named_condition_find: offset_to_ptr returned NULL for offset=%llu\n",
-                            (unsigned long long)e->object_offset);
+                if (e->object_offset != 0) {
+                    void* p = offset_to_ptr(shm_mgr, (spm_ip_shm_offset_t)e->object_offset);
+                    if (!p) {
+                        fprintf(stderr, "named_condition_find: offset_to_ptr returned NULL for offset=%llu\n",
+                                (unsigned long long)e->object_offset);
+                        return SPM_IP_FAILED;
+                    }
+                    struct spm_ip_condition* c = (struct spm_ip_condition*)p;
+                    fprintf(stderr, "named_condition_find: returning inline condition at %p (name_offset=%llu)\n",
+                            p, (unsigned long long)e->object_offset);
+                    *condition = (spm_ip_condition_t*)p;
+                    return SPM_IP_SUCCESS;
+                } else {
+                    /* No inline object registered; POSIX fallback for condition discovery is not supported */
+                    fprintf(stderr, "named_condition_find: registry entry for '%s' has object_offset==0, POSIX fallback unsupported (waited=%dms)\n", name, waited);
                     return SPM_IP_FAILED;
                 }
-                struct spm_ip_condition* c = (struct spm_ip_condition*)p;
-                fprintf(stderr, "named_condition_find: returning inline condition at %p (name_offset=%llu)\n",
-                        p, (unsigned long long)e->object_offset);
-                *condition = (spm_ip_condition_t*)p;
-                return SPM_IP_SUCCESS;
-            } else {
-                /* No inline object registered; POSIX fallback for condition discovery is not supported */
-                fprintf(stderr, "named_condition_find: registry entry for '%s' has object_offset==0, POSIX fallback unsupported\n", name);
-                return SPM_IP_FAILED;
-            }
 #endif
+            }
+        } else {
+            fprintf(stderr, "named_condition_find: registry miss for name='%s' (attempt, waited=%dms)\n", name, waited);
         }
-    } else {
-        fprintf(stderr, "named_condition_find: registry miss for name='%s'\n", name);
+
+#ifdef _WIN32
+        Sleep(SLEEP_MS);
+#else
+        {
+            struct timespec ts = {0, SLEEP_MS * 1000000};
+            nanosleep(&ts, NULL);
+        }
+#endif
+        waited += SLEEP_MS;
     }
+
     return SPM_IP_FAILED;
 }
 
@@ -1936,7 +2384,14 @@ SPM_IP_API spm_ip_error_t spm_ip_condition_notify_all(spm_ip_condition_t* condit
     if (!condition) return SPM_IP_FAILED;
 #ifdef _WIN32
     struct spm_ip_condition* c=(void*)condition;
-    if (!PulseEvent(c->handle)) return SPM_IP_FAILED;
+    /* Use SetEvent for reliable cross-process notification (PulseEvent is unreliable). */
+    if (!SetEvent(c->handle)) {
+        DWORD gle = GetLastError();
+        fprintf(stderr, "spm_ip_condition_notify_all: SetEvent failed handle=%p GetLastError=%lu\n", (void*)c->handle, (unsigned long)gle);
+        return SPM_IP_FAILED;
+    } else {
+        fprintf(stderr, "spm_ip_condition_notify_all: SetEvent succeeded handle=%p\n", (void*)c->handle);
+    }
     return SPM_IP_SUCCESS;
 #else
     struct spm_ip_condition* c=(void*)condition;
@@ -1948,9 +2403,24 @@ SPM_IP_API spm_ip_error_t spm_ip_condition_notify_all(spm_ip_condition_t* condit
 SPM_IP_API spm_ip_error_t spm_ip_condition_wait(spm_ip_condition_t* condition, spm_ip_mutex_t* mutex) {
     if (!condition || !mutex) return SPM_IP_FAILED;
 #ifdef _WIN32
-    /* Windows: wait on event with releasing mutex is complex; simplified as wait with infinite */
+    /* Windows: release the caller's mutex before waiting and re-acquire it after wait.
+     * This mirrors POSIX semantics (unlock while waiting) and prevents the deadlock
+     * where the child holds the mutex and the parent cannot acquire it to perform notify.
+     */
     struct spm_ip_condition* c=(void*)condition;
+    /* Release user mutex before waiting */
+    if (spm_ip_mutex_unlock(mutex) != SPM_IP_SUCCESS) {
+        return SPM_IP_FAILED;
+    }
+    fprintf(stderr, "spm_ip_condition_wait: waiting on handle=%p (mutex released)\n", (void*)c->handle);
     DWORD r = WaitForSingleObject(c->handle, INFINITE);
+    DWORD gle = GetLastError();
+    fprintf(stderr, "spm_ip_condition_wait: WaitForSingleObject returned %lu GetLastError=%lu\n", (unsigned long)r, (unsigned long)gle);
+    /* Re-acquire user mutex before returning (best-effort). */
+    if (spm_ip_mutex_lock(mutex) != SPM_IP_SUCCESS) {
+        /* failed to re-lock -> report failure */
+        return SPM_IP_FAILED;
+    }
     return (r==WAIT_OBJECT_0)?SPM_IP_SUCCESS:SPM_IP_FAILED;
 #else
     struct spm_ip_condition* c=(void*)condition;
