@@ -8,7 +8,7 @@ mkdir -p linux_build
 cd linux_build
 
 echo "Running CMake configuration..."
-cmake .. -DCMAKE_BUILD_TYPE=Release
+cmake .. -DCMAKE_BUILD_TYPE=Debug
 
 echo
 echo "Building project..."

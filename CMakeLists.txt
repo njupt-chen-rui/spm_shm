@@ -53,20 +53,13 @@ set(LIB_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/spm_ip_shm.h
 )
 
-set(LIB_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_xp_shm_common.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_xp_memory_manager.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_xp_serialization.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_xp_sync_manager.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_xp_complex_data.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_ip_shm.c
-)
+# Collect C sources under src/ to avoid hard-failing when some example/common files are absent.
+file(GLOB LIB_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/*.c")
+list(REMOVE_DUPLICATES LIB_SOURCES)
 
-# Platform-specific sources
-if(WIN32)
-    list(APPEND LIB_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_xp_shm_windows.c)
-else()
-    list(APPEND LIB_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_xp_shm_posix.c)
+# Ensure required IP shim implementation exists.
+if (NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/spm_ip_shm.c")
+    message(FATAL_ERROR "Required source ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_ip_shm.c not found")
 endif()
 
 # Create static library
@@ -110,12 +103,18 @@ if(WIN32)
 endif()
 
 # Build executables
-add_executable(spm_xp_producer ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_xp_producer.c)
-target_link_libraries(spm_xp_producer spm_xp_shm_static)
+# Producer/consumer examples: only add when the example sources exist.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_xp_producer.c")
+    add_executable(spm_xp_producer ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_xp_producer.c)
+    target_link_libraries(spm_xp_producer spm_xp_shm_static)
+endif()
+ 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_xp_consumer.c")
+    add_executable(spm_xp_consumer ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_xp_consumer.c)
+    target_link_libraries(spm_xp_consumer spm_xp_shm_static)
+endif()
 
-add_executable(spm_xp_consumer ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_xp_consumer.c)
-target_link_libraries(spm_xp_consumer spm_xp_shm_static)
-
+option(BUILD_EXAMPLES "Build example programs" ON)
 if(BUILD_EXAMPLES)
     # New: spm_ip interface example programs (migrated examples)
     # These examples demonstrate the spm_ip wrapper usage (producer/consumer and complex data).
@@ -129,78 +128,162 @@ if(BUILD_EXAMPLES)
         target_link_libraries(spm_ip_consumer spm_xp_shm_static)
     endif()
 
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_complex_data.c")
-        add_executable(spm_ip_complex_data ${CMAKE_CURRENT_SOURCE_DIR}/examples/spm_ip_complex_data.c)
-        target_link_libraries(spm_ip_complex_data spm_xp_shm_static)
-    endif()
 endif()
 
 # Optional: Build test programs
 option(BUILD_TESTS "Build test programs" ON)
 if(BUILD_TESTS)
     enable_testing()
+    # Add basic spm_ip_shm example test (simple smoke test created for development)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shm_basic.c")
+        add_executable(spm_ip_shm_basic_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shm_basic.c)
+        target_link_libraries(spm_ip_shm_basic_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmBasicTest COMMAND $<TARGET_FILE:spm_ip_shm_basic_test>)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shm_named_alloc.c")
+        add_executable(spm_shm_named_alloc_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shm_named_alloc.c)
+        target_link_libraries(spm_shm_named_alloc_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmNamedTest COMMAND $<TARGET_FILE:spm_shm_named_alloc_test>)
+    endif()
+
+    # Reuse test: fill shared memory, free half randomly, then try to reallocate
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shm_reuse.c")
+        add_executable(spm_shm_reuse_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shm_reuse.c)
+        target_link_libraries(spm_shm_reuse_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmReuseTest COMMAND $<TARGET_FILE:spm_shm_reuse_test>)
+    endif()
+
+    # Sync registry fill/invalidate test: fill registry, invalidate half entries, then re-create
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sync_registry_fill.c")
+        add_executable(spm_ip_sync_registry_fill_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sync_registry_fill.c)
+        target_link_libraries(spm_ip_sync_registry_fill_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmSyncRegistryFillTest COMMAND $<TARGET_FILE:spm_ip_sync_registry_fill_test>)
+    endif()
+
+    # Sync registry small test: create 3 named semaphores, destroy middle, recreate and verify reuse
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sync_registry_small.c")
+        add_executable(spm_ip_sync_registry_small_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sync_registry_small.c)
+        target_link_libraries(spm_ip_sync_registry_small_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmSyncRegistrySmallTest COMMAND $<TARGET_FILE:spm_ip_sync_registry_small_test>)
+    endif()
+
+
+    # Add concurrent multi-process stress test for spm_ip_shm
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_ip_concurrent.c")
+        add_executable(spm_ip_concurrent_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_ip_concurrent.c)
+        target_link_libraries(spm_ip_concurrent_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmConcurrentTest COMMAND $<TARGET_FILE:spm_ip_concurrent_test>)
+    endif()
+
+    # Add multi-producer multi-consumer MPMC test for spm_ip_shm
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_ip_mpmc.c")
+        add_executable(spm_ip_mpmc_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_ip_mpmc.c)
+        target_link_libraries(spm_ip_mpmc_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmMpmcTest COMMAND $<TARGET_FILE:spm_ip_mpmc_test>)
+    endif()
+
+    # Add single-process comprehensive interface test
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_all_interfaces.c")
+        add_executable(spm_ip_all_interfaces_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_all_interfaces.c)
+        target_link_libraries(spm_ip_all_interfaces_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmAllInterfacesTest COMMAND $<TARGET_FILE:spm_ip_all_interfaces_test>)
+    endif()
     
-    # Add test executable if test file exists
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_build.c")
-        add_executable(spm_xp_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_build.c)
-        target_link_libraries(spm_xp_test spm_xp_shm_static)
-        # Use full target file path so tests work with multi-config generators (Visual Studio)
-        add_test(NAME BasicTest COMMAND $<TARGET_FILE:spm_xp_test>)
+    # Add multi-process comprehensive interface test (POSIX)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_all_interfaces_mp.c")
+        add_executable(spm_ip_all_interfaces_mp_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_all_interfaces_mp.c)
+        target_link_libraries(spm_ip_all_interfaces_mp_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmAllInterfacesMpTest COMMAND $<TARGET_FILE:spm_ip_all_interfaces_mp_test>)
     endif()
     
-    # Add comprehensive test suite
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_xp_shm.c")
-        add_executable(spm_xp_test_suite ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_xp_shm.c)
-        target_link_libraries(spm_xp_test_suite spm_xp_shm_static)
-        add_test(NAME FullTestSuite COMMAND $<TARGET_FILE:spm_xp_test_suite>)
+    # Add semaphore cross-process tests (POSIX)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_semaphore_crossproc.c")
+        add_executable(spm_ip_semaphore_crossproc_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_semaphore_crossproc.c)
+        target_link_libraries(spm_ip_semaphore_crossproc_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmSemaphoreCrossProcTest COMMAND $<TARGET_FILE:spm_ip_semaphore_crossproc_test>)
     endif()
     
-    # Add memory manager unit tests
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_memory_manager.c")
-        add_executable(spm_xp_test_memory ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_memory_manager.c)
-        target_link_libraries(spm_xp_test_memory spm_xp_shm_static)
-        add_test(NAME MemoryManagerTests COMMAND $<TARGET_FILE:spm_xp_test_memory>)
+    # Add condition variable cross-process tests (POSIX)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_condvar_crossproc.c")
+        add_executable(spm_ip_condvar_crossproc_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_condvar_crossproc.c)
+        target_link_libraries(spm_ip_condvar_crossproc_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmCondVarCrossProcTest COMMAND $<TARGET_FILE:spm_ip_condvar_crossproc_test>)
     endif()
 
-    # Add spm_ip_shm tests (wrapper-level API tests)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_ip_shm.c")
-        add_executable(spm_ip_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_ip_shm.c)
-        target_link_libraries(spm_ip_test spm_xp_shm_static)
-        add_test(NAME SpmIpShmTest COMMAND $<TARGET_FILE:spm_ip_test>)
+    # Add named semaphore access cross-process test
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_semaphore_access.c")
+        add_executable(spm_ip_named_semaphore_access_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_semaphore_access.c)
+        target_link_libraries(spm_ip_named_semaphore_access_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmNamedSemaphoreAccessTest COMMAND $<TARGET_FILE:spm_ip_named_semaphore_access_test>)
     endif()
 
-    # Add expansion basic tests
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expansion_basic.c")
-        add_executable(spm_xp_test_expansion_basic ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expansion_basic.c)
-        target_link_libraries(spm_xp_test_expansion_basic spm_xp_shm_static)
-        add_test(NAME ExpansionBasicTest COMMAND $<TARGET_FILE:spm_xp_test_expansion_basic>)
+    # Add small named semaphore cross-process test (POSIX + Windows child-mode)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_semaphore_small.c")
+        add_executable(spm_ip_named_semaphore_small_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_semaphore_small.c)
+        target_link_libraries(spm_ip_named_semaphore_small_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmNamedSemaphoreSmallTest COMMAND $<TARGET_FILE:spm_ip_named_semaphore_small_test>)
+    endif()
+    
+    # Add named condition variable access cross-process test
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_condvar_access.c")
+        add_executable(spm_ip_named_condvar_access_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_condvar_access.c)
+        target_link_libraries(spm_ip_named_condvar_access_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmNamedCondVarAccessTest COMMAND $<TARGET_FILE:spm_ip_named_condvar_access_test>)
+    endif()
+    
+    # Add named mutex access cross-process test
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_mutex_access.c")
+        add_executable(spm_ip_named_mutex_access_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_mutex_access.c)
+        target_link_libraries(spm_ip_named_mutex_access_test spm_xp_shm_static)
+        add_test(NAME SpmIpShmNamedMutexAccessTest COMMAND $<TARGET_FILE:spm_ip_named_mutex_access_test>)
     endif()
 
-    # Add expansion boundary tests
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expansion_boundary.c")
-        add_executable(spm_xp_test_expansion_boundary ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expansion_boundary.c)
-        target_link_libraries(spm_xp_test_expansion_boundary spm_xp_shm_static)
-        add_test(NAME ExpansionBoundaryTest COMMAND $<TARGET_FILE:spm_xp_test_expansion_boundary>)
+    # Prefer a unified multi-producer / multi-consumer test.
+    # If a dedicated MPMC test target exists, use it as the single combined test.
+    # Otherwise, if both producer and consumer example targets exist, create a single
+    # ProducerConsumerTest that runs both processes together (platform-specific fallback).
+    if(TARGET spm_ip_mpmc_test)
+        add_test(NAME SPMShmMPMCTest COMMAND $<TARGET_FILE:spm_ip_mpmc_test> 3 3 200 64)
+        set_tests_properties(SPMShmMPMCTest PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+    elseif(TARGET spm_ip_producer AND TARGET spm_ip_consumer)
+        # Fallback: add separate Producer and Consumer tests but force ordering so they run
+        # as a single logical step. This avoids complex shell quoting on Windows while
+        # preserving test granularity for easier debugging.
+        add_test(NAME ProducerTest COMMAND $<TARGET_FILE:spm_ip_producer> --count 10 --interval 100)
+        add_test(NAME ConsumerTest COMMAND $<TARGET_FILE:spm_ip_consumer> --count 10)
+        # Ensure tests run serially and consumer runs after producer to avoid races
+        set_tests_properties(ProducerTest PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+        set_tests_properties(ConsumerTest PROPERTIES DEPENDS ProducerTest TIMEOUT 120 RUN_SERIAL TRUE)
     endif()
+endif()
 
-    # Add expansion concurrent tests
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expansion_concurrent.c")
-        add_executable(spm_xp_test_expansion_concurrent ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_expansion_concurrent.c)
-        target_link_libraries(spm_xp_test_expansion_concurrent spm_xp_shm_static)
-        add_test(NAME ExpansionConcurrentTest COMMAND $<TARGET_FILE:spm_xp_test_expansion_concurrent>)
-    endif()
+# Set TIMEOUT and RUN_SERIAL for multi-process tests to avoid hangs and ordering issues on Windows/CI.
+# Each property block is guarded by an existence check so it only applies when the corresponding test was added.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_ip_concurrent.c")
+    set_tests_properties(SpmIpShmConcurrentTest PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spm_ip_mpmc.c")
+    set_tests_properties(SpmIpShmMpmcTest PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_all_interfaces_mp.c")
+    set_tests_properties(SpmIpShmAllInterfacesMpTest PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_semaphore_crossproc.c")
+    set_tests_properties(SpmIpShmSemaphoreCrossProcTest PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_condvar_crossproc.c")
+    set_tests_properties(SpmIpShmCondVarCrossProcTest PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_condvar_access.c")
+    set_tests_properties(SpmIpShmNamedCondVarAccessTest PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+endif()
 
-    # Add producer-consumer test
-    # Use platform-specific invocation to avoid using shell background (&) which breaks on Windows/multi-config.
-    if(WIN32)
-        # On Windows use cmd to start producer in background, sleep briefly, then run consumer.
-        add_test(NAME ProducerConsumerTest
-                 COMMAND cmd /C "start \"\" /B \"$<TARGET_FILE:spm_xp_producer>\" --count 10 --interval 100 & timeout /T 1 /NOBREAK > NUL & \"$<TARGET_FILE:spm_xp_consumer>\" --count 10")
-    else()
-        # On Unix-like systems use /bin/sh -c to background producer then run consumer.
-        add_test(NAME ProducerConsumerTest
-                 COMMAND /bin/sh -c \"$<TARGET_FILE:spm_xp_producer> --count 10 --interval 100 & sleep 1; $<TARGET_FILE:spm_xp_consumer> --count 10\")
-    endif()
+# Set timeout and run-serial for the small named semaphore test if present
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_named_semaphore_small.c")
+    set_tests_properties(SpmIpShmNamedSemaphoreSmallTest PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shm_reuse.c")
+    set_tests_properties(SpmIpShmReuseTest PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
 endif()
 
 # Optional: Build examples
@@ -233,8 +316,15 @@ if(BUILD_EXAMPLES)
 endif()
 
 # Installation rules
-install(TARGETS spm_xp_shm_static spm_xp_shm_shared
-        spm_xp_producer spm_xp_consumer
+# Install library targets and any example targets that were actually built.
+set(_INSTALL_TARGETS spm_xp_shm_static spm_xp_shm_shared)
+if (TARGET spm_xp_producer)
+    list(APPEND _INSTALL_TARGETS spm_xp_producer)
+endif()
+if (TARGET spm_xp_consumer)
+    list(APPEND _INSTALL_TARGETS spm_xp_consumer)
+endif()
+install(TARGETS ${_INSTALL_TARGETS}
         EXPORT XPlatformSHMTargets
         RUNTIME DESTINATION bin
         LIBRARY DESTINATION lib
@@ -334,4 +424,3 @@ message(STATUS "  Build type: ${CMAKE_BUILD_TYPE}")
 message(STATUS "  Install prefix: ${CMAKE_INSTALL_PREFIX}")
 message(STATUS "  Build tests: ${BUILD_TESTS}")
 message(STATUS "  Build examples: ${BUILD_EXAMPLES}")
-message(STATUS "")
