@@ -15,65 +15,13 @@
 #endif
 
 #include "spm_ip_shm.h"
+#include "spm_ip_shm_platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <time.h>
 #include <errno.h>
-#ifndef _WIN32
-#include <stdatomic.h>
-#else
-/* Minimal Windows compatibility layer for atomic operations used by this file.
- * We avoid requiring a C11 stdatomic.h on MSVC by mapping the small subset
- * of atomic operations used to Interlocked* APIs.
- */
-#include <windows.h>
-#include <intrin.h>
-#include <stdint.h>
-
-typedef volatile LONG atomic_uint;
- 
-/* Note: signatures mirror the subset usage in this file */
-static inline int atomic_compare_exchange_weak(atomic_uint* obj, uint32_t* expected, uint32_t desired) {
-    LONG orig = InterlockedCompareExchange((volatile LONG*)obj, (LONG)desired, (LONG)(*expected));
-    if (orig == (LONG)(*expected)) return 1;
-    *expected = (uint32_t)orig;
-    return 0;
-}
-/* Provide a strong variant that maps to the weak implementation for MSVC */
-static inline int atomic_compare_exchange_strong(atomic_uint* obj, uint32_t* expected, uint32_t desired) {
-    return atomic_compare_exchange_weak(obj, expected, desired);
-}
-static inline void atomic_store(atomic_uint* obj, uint32_t val) {
-    InterlockedExchange((volatile LONG*)obj, (LONG)val);
-}
-static inline uint32_t atomic_load(atomic_uint* obj) {
-    return (uint32_t)InterlockedCompareExchange((volatile LONG*)obj, 0, 0);
-}
-static inline uint32_t atomic_fetch_add(atomic_uint* obj, uint32_t v) {
-    return (uint32_t)InterlockedExchangeAdd((volatile LONG*)obj, (LONG)v);
-}
-static inline uint32_t atomic_fetch_sub(atomic_uint* obj, uint32_t v) {
-    return (uint32_t)InterlockedExchangeAdd((volatile LONG*)obj, -((LONG)v));
-}
-static inline uint32_t atomic_exchange(atomic_uint* obj, uint32_t v) {
-    return (uint32_t)InterlockedExchange((volatile LONG*)obj, (LONG)v);
-}
-#endif
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <signal.h>
-#include <sys/syscall.h>
-#include <linux/futex.h>
-#include <semaphore.h>
-#include <pthread.h>
-#endif
 
 #define SPM_IP_MAGIC_NUMBER 0x534D5049u  /* 共享内存魔数，用于验证共享内存的有效性 */
 #define SPM_IP_VERSION_MAJOR 1           /* 主版本号 */
@@ -86,31 +34,34 @@ static inline uint32_t atomic_exchange(atomic_uint* obj, uint32_t v) {
  * 该结构体位于共享内存的起始位置，包含了共享内存的所有管理信息。
  * 它用于验证共享内存的有效性，跟踪内存使用情况，以及管理命名分配和同步对象。
  */
-struct spm_ip_metadata_header {
-    uint32_t magic;           /* 魔数，用于验证共享内存的有效性 */
-    uint16_t version_major;   /* 主版本号 */
-    uint16_t version_minor;   /* 次版本号 */
-    uint32_t checksum;        /* 校验和，用于验证元数据的完整性 */
-    uint64_t create_time;     /* 创建时间（毫秒） */
-    uint64_t total_size;      /* 共享内存总大小 */
-    uint64_t metadata_size;   /* 元数据区域大小 */
-    uint64_t data_offset;     /* 数据区域起始偏移量 */
-    uint64_t free_size;       /* 空闲内存大小 */
-    uint64_t allocated_size;  /* 已分配内存大小 */
-    uint64_t alloc_count;     /* 分配计数 */
-    uint64_t free_list_head;  /* 空闲链表头部偏移量 */
-    uint32_t name_index_size; /* 名称索引区域大小 */
-    uint32_t name_index_count;/* 名称索引条目计数 */
-    uint32_t name_index_capacity; /* 名称索引区域容量 */
-    uint32_t name_bucket_count;    /* 名称哈希桶数量 */
-    uint64_t name_index_offset;    /* 名称索引区域偏移量 */
-    uint32_t sync_obj_count;       /* 同步对象计数 */
-    uint32_t sync_obj_capacity;    /* 同步对象容量 */
-    uint64_t sync_obj_offset;      /* 同步对象区域偏移量 */
-    uint32_t platform_id;          /* 平台标识符 */
-    uint32_t page_size;            /* 页面大小 */
-    uint64_t reserved;             /* 保留字段，用于未来扩展 */
-};
+//#ifndef SPM_IP_METADATA_HEADER_DEFINED
+//#define SPM_IP_METADATA_HEADER_DEFINED
+//struct spm_ip_metadata_header {
+//    uint32_t magic;           /* 魔数，用于验证共享内存的有效性 */
+//    uint16_t version_major;   /* 主版本号 */
+//    uint16_t version_minor;   /* 次版本号 */
+//    uint32_t checksum;        /* 校验和，用于验证元数据的完整性 */
+//    uint64_t create_time;     /* 创建时间（毫秒） */
+//    uint64_t total_size;      /* 共享内存总大小 */
+//    uint64_t metadata_size;   /* 元数据区域大小 */
+//    uint64_t data_offset;     /* 数据区域起始偏移量 */
+//    uint64_t free_size;       /* 空闲内存大小 */
+//    uint64_t allocated_size;  /* 已分配内存大小 */
+//    uint64_t alloc_count;     /* 分配计数 */
+//    uint64_t free_list_head;  /* 空闲链表头部偏移量 */
+//    uint32_t name_index_size; /* 名称索引区域大小 */
+//    uint32_t name_index_count;/* 名称索引条目计数 */
+//    uint32_t name_index_capacity; /* 名称索引区域容量 */
+//    uint32_t name_bucket_count;    /* 名称哈希桶数量 */
+//    uint64_t name_index_offset;    /* 名称索引区域偏移量 */
+//    uint32_t sync_obj_count;       /* 同步对象计数 */
+//    uint32_t sync_obj_capacity;    /* 同步对象容量 */
+//    uint64_t sync_obj_offset;      /* 同步对象区域偏移量 */
+//    uint32_t platform_id;          /* 平台标识符 */
+//    uint32_t page_size;            /* 页面大小 */
+//    uint64_t reserved;             /* 保留字段，用于未来扩展 */
+//};
+//#endif /* SPM_IP_METADATA_HEADER_DEFINED */
 
 /* 块头部和尾部结构体
  * 这些结构体用于管理共享内存中的分配块。每个分配块都有一个头部和一个尾部，
@@ -166,11 +117,7 @@ struct spm_ip_sync_object_entry {
 struct spm_ip_shm_mgr {
     void* base_address;                     /* 共享内存基地址 */
     size_t size;                            /* 共享内存大小 */
-#ifdef _WIN32
-    HANDLE platform_handle;                 /* Windows 平台句柄 */
-#else
-    int fd;                                 /* POSIX 文件描述符 */
-#endif
+    void* platform_handle;                  /* 平台相关句柄/FD（opaque） */
     struct spm_ip_metadata_header* metadata;/* 元数据头部指针 */
     /* 简单的全局锁，存储在元数据区域中头部之后的固定偏移量处 */
     uint32_t* global_lock;                  /* 全局锁指针 */
@@ -320,51 +267,6 @@ static bool spm_ip_normalize_name(const char* name, char* out, size_t outlen) {
 }
 
 /* 简单的平台特定等待/唤醒函数 */
-#ifndef _WIN32
-/* POSIX 平台特定等待函数
- * 使用 Linux futex 系统调用实现等待操作
- * 参数：
- *   addr - 等待的地址
- *   val - 等待的值
- */
-static void platform_specific_wait(volatile uint32_t* addr, uint32_t val) {
-    syscall(SYS_futex, addr, FUTEX_WAIT, val, NULL, NULL, 0);
-}
-
-/* POSIX 平台特定唤醒函数
- * 使用 Linux futex 系统调用实现唤醒操作
- * 参数：
- *   addr - 唤醒的地址
- *   count - 唤醒的等待者数量
- */
-static void platform_specific_wake(volatile uint32_t* addr, int count) {
-    syscall(SYS_futex, addr, FUTEX_WAKE, count, NULL, NULL, 0);
-}
-#else
-/* Windows 平台特定等待函数
- * 当 WaitOnAddress 在链接时不可用时的回退等待实现。
- * 这是一个使用睡眠轮询的保守实现，以避免依赖较新的同步导入库。
- * 参数：
- *   addr - 等待的地址
- *   val - 等待的值
- */
-static void platform_specific_wait(volatile uint32_t* addr, uint32_t val) {
-    while (atomic_load((atomic_uint*)addr) == val) {
-        Sleep(1);
-    }
-}
-
-/* Windows 平台特定唤醒函数
- * 无操作回退：轮询等待者将观察到更改的值。
- * 更高效的实现可以为每个桶使用事件对象。
- * 参数：
- *   addr - 唤醒的地址
- *   count - 唤醒的等待者数量
- */
-static void platform_specific_wake(volatile uint32_t* addr, int count) {
-    (void)addr; (void)count;
-}
-#endif
 
 /* 全局锁辅助函数（全局锁存储在共享内存中） */
 /* 获取全局锁函数
@@ -375,12 +277,12 @@ static void platform_specific_wake(volatile uint32_t* addr, int count) {
 static void acquire_global_lock(spm_ip_shm_mgr_t* mgr) {
     if (!mgr || !mgr->global_lock) return;
     uint32_t expected = 0;
-    while (!atomic_compare_exchange_weak((atomic_uint*)mgr->global_lock, &expected, 1)) {
+    while (!atomic_compare_exchange_weak((atomic_uint_t*)mgr->global_lock, &expected, 1)) {
         expected = 0;
-        //fprintf(stderr, "Wait global lock %lu %d offset %lu\n", mgr->global_lock , atomic_load((atomic_uint*)mgr->global_lock), ptr_to_offset(mgr, mgr->global_lock));
+        //fprintf(stderr, "Wait global lock %lu %d offset %lu\n", mgr->global_lock , atomic_load((atomic_uint_t*)mgr->global_lock), ptr_to_offset(mgr, mgr->global_lock));
         platform_specific_wait(mgr->global_lock, 1);
     }
-    //fprintf(stderr, "Acuqire global lock %lu %d offset %lu\n", mgr->global_lock , atomic_load((atomic_uint*)mgr->global_lock), ptr_to_offset(mgr, mgr->global_lock));
+    //fprintf(stderr, "Acuqire global lock %lu %d offset %lu\n", mgr->global_lock , atomic_load((atomic_uint_t*)mgr->global_lock), ptr_to_offset(mgr, mgr->global_lock));
 }
 
 /* 释放全局锁函数
@@ -390,9 +292,9 @@ static void acquire_global_lock(spm_ip_shm_mgr_t* mgr) {
  */
 static void release_global_lock(spm_ip_shm_mgr_t* mgr) {
     if (!mgr || !mgr->global_lock) return;
-    atomic_store((atomic_uint*)mgr->global_lock, 0);
+    atomic_store((atomic_uint_t*)mgr->global_lock, 0);
     platform_specific_wake(mgr->global_lock, 1);
-    //fprintf(stderr, "Releasing global lock %lu %d offset %lu\n", mgr->global_lock , atomic_load((atomic_uint*)mgr->global_lock), ptr_to_offset(mgr, mgr->global_lock));
+    //fprintf(stderr, "Releasing global lock %lu %d offset %lu\n", mgr->global_lock , atomic_load((atomic_uint_t*)mgr->global_lock), ptr_to_offset(mgr, mgr->global_lock));
 }
 
 /* 桶锁辅助函数：每个桶都有一个小的 uint32_t 锁字段 */
@@ -406,21 +308,16 @@ static void release_global_lock(spm_ip_shm_mgr_t* mgr) {
 static void bucket_lock(spm_ip_shm_mgr_t* mgr, struct spm_ip_hash_bucket* b) {
     if (!b) return;
     uint32_t expected = 0;
-    while (!atomic_compare_exchange_weak((atomic_uint*)&b->lock, &expected, 1)) {
+    while (!atomic_compare_exchange_weak((atomic_uint_t*)&b->lock, &expected, 1)) {
         expected = 0;
         platform_specific_wait(&b->lock, 1);
     }
     /* 如果正在进行重新哈希，则退避并重试 */
     if (mgr && (mgr->metadata->reserved & 1ULL)) {
         /* 释放锁并短暂等待 */
-        atomic_store((atomic_uint*)&b->lock, 0);
+        atomic_store((atomic_uint_t*)&b->lock, 0);
         platform_specific_wake(&b->lock, 1);
-#ifdef _WIN32
-        Sleep(1);
-#else
-        struct timespec ts = {0, 1000000};
-        nanosleep(&ts, NULL);
-#endif
+        platform_sleep_ms(1);
         /* 递归重试 */
         bucket_lock(mgr, b);
     }
@@ -433,7 +330,7 @@ static void bucket_lock(spm_ip_shm_mgr_t* mgr, struct spm_ip_hash_bucket* b) {
  */
 static void bucket_unlock(struct spm_ip_hash_bucket* b) {
     if (!b) return;
-    atomic_store((atomic_uint*)&b->lock, 0);
+    atomic_store((atomic_uint_t*)&b->lock, 0);
     platform_specific_wake(&b->lock, 1);
 }
 
@@ -443,18 +340,7 @@ static void bucket_unlock(struct spm_ip_hash_bucket* b) {
  *   当前时间（毫秒）
  */
 static uint64_t current_time_ms(void) {
-#ifdef _WIN32
-    /* Windows 实现：使用 FILETIME 获取当前时间 */
-    FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
-    uint64_t t = (((uint64_t)ft.dwHighDateTime)<<32) | ft.dwLowDateTime;
-    return t/10000;
-#else
-    /* POSIX 实现：使用 clock_gettime 获取当前时间 */
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (uint64_t)ts.tv_sec*1000 + ts.tv_nsec/1000000;
-#endif
+    return platform_current_time_ms();
 }
 
 /* 元数据工具函数 */
@@ -567,8 +453,8 @@ static spm_ip_error_t register_sync_object(spm_ip_shm_mgr_t* mgr, uint32_t type,
 
     /* Diagnostic: snapshot of metadata at creator side */
     {
-        uint32_t sc = atomic_load((atomic_uint*)&m->sync_obj_count);
-        uint32_t cs = atomic_load((atomic_uint*)&m->checksum);
+        uint32_t sc = atomic_load((atomic_uint_t*)&m->sync_obj_count);
+        uint32_t cs = atomic_load((atomic_uint_t*)&m->checksum);
         fprintf(stderr, "register_sync_object: entering name='%s' sync_obj_offset=%llu sync_obj_count=%u checksum=%u sync_obj_capacity=%u\n",
                 name, (unsigned long long)m->sync_obj_offset, (unsigned)sc, (unsigned)cs, (unsigned)m->sync_obj_capacity);
     }
@@ -598,17 +484,12 @@ static spm_ip_error_t register_sync_object(spm_ip_shm_mgr_t* mgr, uint32_t type,
                 existing->object_offset = object_offset;
                 /* update checksum atomically to ensure cross-process visibility ordering */
                 uint32_t new_checksum = calculate_metadata_checksum(m);
-                atomic_store((atomic_uint*)&m->checksum, new_checksum);
-#ifdef _WIN32
-                /* Ensure registry update is visible to other processes mapping the file.
-                   Flush the updated entry and the metadata header so other mappers observe
-                   the change promptly. */
+                atomic_store((atomic_uint_t*)&m->checksum, new_checksum);
                 {
                     size_t entry_size = (size_t)(sizeof(struct spm_ip_sync_object_entry) + existing->name_length + 1);
-                    FlushViewOfFile((LPCVOID)existing, (SIZE_T)entry_size);
-                    FlushViewOfFile((LPCVOID)m, (SIZE_T)sizeof(*m));
+                    platform_flush(existing, entry_size);
+                    platform_flush(m, sizeof(*m));
                 }
-#endif
                 fprintf(stderr, "register_sync_object: updated existing entry for name='%s' object_offset=%llu at off=%llu\n",
                         name, (unsigned long long)object_offset, (unsigned long long)existing_off);
                 release_global_lock(mgr);
@@ -642,15 +523,10 @@ static spm_ip_error_t register_sync_object(spm_ip_shm_mgr_t* mgr, uint32_t type,
                 char* nbuf = (char*)(existing + 1);
                 memcpy(nbuf, name, nl);
                 nbuf[nl] = '\0';
-#ifdef _WIN32
-                FlushViewOfFile((LPCVOID)existing, (SIZE_T)entry_size);
-#endif
+                platform_flush(existing, entry_size);
                 uint32_t new_checksum = calculate_metadata_checksum(m);
-                atomic_store((atomic_uint*)&m->checksum, new_checksum);
-#ifdef _WIN32
-                /* Ensure metadata header is also flushed so other processes see the updated checksum/count */
-                FlushViewOfFile((LPCVOID)m, (SIZE_T)sizeof(*m));
-#endif
+                atomic_store((atomic_uint_t*)&m->checksum, new_checksum);
+                platform_flush(m, sizeof(*m));
                 fprintf(stderr, "register_sync_object: reused existing invalidated slot at pos=%u for name='%s' object_offset=%llu (old_slot_size=%u)\n",
                         pos, name, (unsigned long long)object_offset, old_size);
                 release_global_lock(mgr);
@@ -702,16 +578,11 @@ static spm_ip_error_t register_sync_object(spm_ip_shm_mgr_t* mgr, uint32_t type,
                     char* nbuf = (char*)(e + 1);
                     memcpy(nbuf, name, nl);
                     nbuf[nl] = '\0';
-#ifdef _WIN32
-                    FlushViewOfFile((LPCVOID)e, (SIZE_T)entry_size);
-#endif
+                    platform_flush(e, entry_size);
                     /* update checksum to publish change */
                     uint32_t new_checksum = calculate_metadata_checksum(m);
-                    atomic_store((atomic_uint*)&m->checksum, new_checksum);
-#ifdef _WIN32
-                    /* Ensure metadata header is also flushed so other processes see the updated checksum/count */
-                    FlushViewOfFile((LPCVOID)m, (SIZE_T)sizeof(*m));
-#endif
+                    atomic_store((atomic_uint_t*)&m->checksum, new_checksum);
+                    platform_flush(m, sizeof(*m));
                     fprintf(stderr, "register_sync_object: reused slot at pos=%u for name='%s' object_offset=%llu (old_slot_size=%u)\n",
                             pos, name, (unsigned long long)object_offset, old_size);
                     release_global_lock(mgr);
@@ -743,19 +614,14 @@ static spm_ip_error_t register_sync_object(spm_ip_shm_mgr_t* mgr, uint32_t type,
         memcpy(nbuf, name, nl);
         nbuf[nl] = '\0';
 
-#ifdef _WIN32
-        FlushViewOfFile((LPCVOID)dest, (SIZE_T)entry_size);
-#endif
+        platform_flush(dest, entry_size);
 
-        uint32_t new_count = atomic_load((atomic_uint*)&m->sync_obj_count) + entry_size;
-        atomic_store((atomic_uint*)&m->sync_obj_count, new_count);
+        uint32_t new_count = atomic_load((atomic_uint_t*)&m->sync_obj_count) + entry_size;
+        atomic_store((atomic_uint_t*)&m->sync_obj_count, new_count);
 
         uint32_t new_checksum = calculate_metadata_checksum(m);
-        atomic_store((atomic_uint*)&m->checksum, new_checksum);
-#ifdef _WIN32
-        /* Flush metadata header so other processes observe both the new count and checksum. */
-        FlushViewOfFile((LPCVOID)m, (SIZE_T)sizeof(*m));
-#endif
+        atomic_store((atomic_uint_t*)&m->checksum, new_checksum);
+        platform_flush(m, sizeof(*m));
 
         fprintf(stderr, "register_sync_object: type=%u name='%s' object_offset=%llu sync_obj_count=%u\n",
                 (unsigned)type, name, (unsigned long long)e->object_offset, (unsigned)new_count);
@@ -787,8 +653,8 @@ static spm_ip_error_t find_sync_object_by_name(spm_ip_shm_mgr_t* mgr, const char
 
     /* Debug: print summary to help diagnose races (use atomic loads for volatile fields) */
     {
-        uint32_t current_count = atomic_load((atomic_uint*)&m->sync_obj_count);
-        uint32_t current_checksum = atomic_load((atomic_uint*)&m->checksum);
+        uint32_t current_count = atomic_load((atomic_uint_t*)&m->sync_obj_count);
+        uint32_t current_checksum = atomic_load((atomic_uint_t*)&m->checksum);
         fprintf(stderr, "find_sync_object_by_name: entering name='%s' sync_obj_offset=%llu sync_obj_count=%u checksum=%u sync_obj_capacity=%u\n",
                 name, (unsigned long long)m->sync_obj_offset, (unsigned)current_count, (unsigned)current_checksum, (unsigned)m->sync_obj_capacity);
     }
@@ -796,8 +662,8 @@ static spm_ip_error_t find_sync_object_by_name(spm_ip_shm_mgr_t* mgr, const char
     /* Retry loop: if metadata changes while scanning, try again a few times. */
     const int MAX_ATTEMPTS = 10;
     for (int attempt = 0; attempt < MAX_ATTEMPTS; ++attempt) {
-        uint32_t snapshot_checksum = atomic_load((atomic_uint*)&m->checksum);
-        uint32_t used = atomic_load((atomic_uint*)&m->sync_obj_count);
+        uint32_t snapshot_checksum = atomic_load((atomic_uint_t*)&m->checksum);
+        uint32_t used = atomic_load((atomic_uint_t*)&m->sync_obj_count);
         uint32_t pos = 0;
         uint64_t _find_time = current_time_ms();
         fprintf(stderr, "find_sync_object_by_name: attempt=%d time=%llu snapshot_checksum=%u sync_obj_count=%u sync_obj_capacity=%u\n",
@@ -835,12 +701,7 @@ static spm_ip_error_t find_sync_object_by_name(spm_ip_shm_mgr_t* mgr, const char
         }
 
         /* Otherwise a concurrent modification occurred; retry after a short pause to reduce contention. */
-#ifdef _WIN32
-        Sleep(1);
-#else
-        struct timespec ts = {0, 1000000}; /* 1ms */
-        nanosleep(&ts, NULL);
-#endif
+        platform_sleep_ms(1);
     }
 
     fprintf(stderr, "find_sync_object_by_name: not found name='%s'\n", name);
@@ -1022,61 +883,23 @@ SPM_IP_API spm_ip_error_t spm_ip_create_shm(spm_ip_shm_mgr_t** shm_mgr, const ch
     if (shm_mgr == NULL || name == NULL || size < 1024) return SPM_IP_FAILED;
     size_t page = 4096;
     size_t aligned = align_up(size, page);
-#ifdef _WIN32
     char norm_name[SPM_IP_MAX_NAME_LEN+1];
     if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
-    HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (DWORD)aligned, norm_name);
-    if (h == NULL) return SPM_IP_FAILED;
-    void* ptr = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0,0,aligned);
-    if (ptr == NULL) { CloseHandle(h); return SPM_IP_FAILED; }
-#else
-    char norm_name[SPM_IP_MAX_NAME_LEN+1];
-    if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
-    int fd = shm_open(norm_name, O_CREAT | O_RDWR | O_EXCL, 0666);
-    if (fd == -1) {
-        int err = errno;
-        fprintf(stderr, "spm_ip_create_shm: shm_open('%s') failed errno=%d:%s\n", norm_name, err, strerror(err));
-        return SPM_IP_FAILED;
-    }
-    if (ftruncate(fd, aligned) == -1) {
-        int err = errno;
-        fprintf(stderr, "spm_ip_create_shm: ftruncate(fd=%d, size=%zu) failed errno=%d:%s\n", fd, aligned, err, strerror(err));
-        close(fd);
-        shm_unlink(norm_name);
-        return SPM_IP_FAILED;
-    }
-    void* ptr = mmap(NULL, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (ptr == MAP_FAILED) {
-        int err = errno;
-        fprintf(stderr, "spm_ip_create_shm: mmap failed errno=%d:%s\n", err, strerror(err));
-        close(fd);
-        shm_unlink(norm_name);
-        return SPM_IP_FAILED;
-    }
-#endif
+    void* handle = NULL;
+    void* ptr = NULL;
+    if (platform_map_create(norm_name, aligned, &ptr, &handle) != 0) return SPM_IP_FAILED;
     struct spm_ip_metadata_header* metadata = (struct spm_ip_metadata_header*)ptr;
     initialize_metadata(metadata, aligned);
-#ifdef _WIN32
-    /* Ensure freshly initialized metadata is visible to other processes that
-       will MapViewOfFile after we return (important before spawning child). */
-    FlushViewOfFile((LPCVOID)metadata, (SIZE_T)sizeof(*metadata));
-#endif
+    /* Ensure freshly initialized metadata is visible to other processes (best-effort). */
+    platform_flush(metadata, sizeof(*metadata));
     spm_ip_shm_mgr_t* mgr = malloc(sizeof(*mgr));
     if (!mgr) {
-#ifdef _WIN32
-        UnmapViewOfFile(ptr); CloseHandle(h);
-#else
-        munmap(ptr, aligned); close(fd); shm_unlink(norm_name);
-#endif
+        platform_map_unmap_close(ptr, aligned, handle);
         return SPM_IP_FAILED;
     }
     mgr->base_address = ptr; mgr->size = aligned; mgr->metadata = metadata;
-#ifdef _WIN32
-    mgr->platform_handle = h;
-#else
-    mgr->fd = fd;
-#endif
-    mgr->global_lock = (uint32_t*)((uintptr_t)ptr + sizeof(*metadata)); /* place after header */
+    mgr->platform_handle = handle;
+    mgr->global_lock = (atomic_uint_t*)((uintptr_t)ptr + sizeof(*metadata)); /* place after header */
     *(mgr->global_lock) = 0;
     /* set name_buckets pointer */
     mgr->name_buckets = (struct spm_ip_hash_bucket*)((uintptr_t)ptr + metadata->name_index_offset);
@@ -1086,65 +909,31 @@ SPM_IP_API spm_ip_error_t spm_ip_create_shm(spm_ip_shm_mgr_t** shm_mgr, const ch
 
 SPM_IP_API spm_ip_error_t spm_ip_open_shm(spm_ip_shm_mgr_t** shm_mgr, const char* name) {
     if (shm_mgr==NULL || name==NULL) return SPM_IP_FAILED;
-#ifdef _WIN32
     char norm_name[SPM_IP_MAX_NAME_LEN+1];
     if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
-    HANDLE h = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, norm_name);
-    if (h==NULL) return SPM_IP_FAILED;
-    /* size unknown; map entire object by querying info not implemented; assume user knows layout */
-    /* Simplified: map first page to read metadata size */
-    void* ptr = MapViewOfFile(h, FILE_MAP_ALL_ACCESS,0,0,4096);
-    if (!ptr) { CloseHandle(h); return SPM_IP_FAILED; }
-    struct spm_ip_metadata_header* m = (struct spm_ip_metadata_header*)ptr;
-    size_t total = (size_t)m->total_size;
-    UnmapViewOfFile(ptr);
-    ptr = MapViewOfFile(h, FILE_MAP_ALL_ACCESS,0,0,total);
-    if (!ptr) { CloseHandle(h); return SPM_IP_FAILED; }
+    void* handle = NULL;
+    void* ptr = NULL;
+    size_t total = 0;
+    if (platform_map_open(norm_name, &ptr, &total, &handle) != 0) return SPM_IP_FAILED;
     struct spm_ip_metadata_header* metadata = (struct spm_ip_metadata_header*)ptr;
-#ifdef _WIN32
-    /* Diagnostic: print metadata observed by the process that opened the mapping */
     {
-        uint32_t sc = atomic_load((atomic_uint*)&metadata->sync_obj_count);
-        uint32_t cs = atomic_load((atomic_uint*)&metadata->checksum);
+        uint32_t sc = atomic_load((atomic_uint_t*)&metadata->sync_obj_count);
+        uint32_t cs = atomic_load((atomic_uint_t*)&metadata->checksum);
         fprintf(stderr, "spm_ip_open_shm: mapped metadata sync_obj_offset=%llu sync_obj_count=%u checksum=%u sync_obj_capacity=%u\n",
                 (unsigned long long)metadata->sync_obj_offset, (unsigned)sc, (unsigned)cs, (unsigned)metadata->sync_obj_capacity);
     }
-#endif
-#else
-    char norm_name[SPM_IP_MAX_NAME_LEN+1];
-    if (!spm_ip_normalize_name(name, norm_name, sizeof(norm_name))) return SPM_IP_FAILED;
-    int fd = shm_open(norm_name, O_RDWR, 0666);
-    if (fd==-1) return SPM_IP_FAILED;
-    struct stat sb; if (fstat(fd,&sb)==-1) { close(fd); return SPM_IP_FAILED; }
-    size_t total = sb.st_size;
-    void* ptr = mmap(NULL, total, PROT_READ|PROT_WRITE, MAP_SHARED, fd,0);
-    if (ptr==MAP_FAILED) { close(fd); return SPM_IP_FAILED; }
-    struct spm_ip_metadata_header* metadata = (struct spm_ip_metadata_header*)ptr;
-#endif
     if (!validate_metadata(metadata)) {
-#ifdef _WIN32
-        UnmapViewOfFile(ptr); CloseHandle(h);
-#else
-        munmap(ptr, total); close(fd);
-#endif
+        platform_map_unmap_close(ptr, total, handle);
         return SPM_IP_FAILED;
     }
     spm_ip_shm_mgr_t* mgr = malloc(sizeof(*mgr));
     if (!mgr) {
-#ifdef _WIN32
-        UnmapViewOfFile(ptr); CloseHandle(h);
-#else
-        munmap(ptr,total); close(fd);
-#endif
+        platform_map_unmap_close(ptr, total, handle);
         return SPM_IP_FAILED;
     }
     mgr->base_address = ptr; mgr->size = total; mgr->metadata = metadata;
-#ifdef _WIN32
-    mgr->platform_handle = h;
-#else
-    mgr->fd = fd;
-#endif
-    mgr->global_lock = (uint32_t*)((uintptr_t)ptr + sizeof(*metadata));
+    mgr->platform_handle = handle;
+    mgr->global_lock = (atomic_uint_t*)((uintptr_t)ptr + sizeof(*metadata));
     mgr->name_buckets = (struct spm_ip_hash_bucket*)((uintptr_t)ptr + metadata->name_index_offset);
 
     /* Attempt to detect and recover locks held by crashed processes (best-effort). */
@@ -1157,13 +946,7 @@ SPM_IP_API spm_ip_error_t spm_ip_open_shm(spm_ip_shm_mgr_t** shm_mgr, const char
 SPM_IP_API spm_ip_error_t spm_ip_delete_shm_mgr(spm_ip_shm_mgr_t** shm_mgr) {
     if (shm_mgr==NULL || *shm_mgr==NULL) return SPM_IP_FAILED;
     spm_ip_shm_mgr_t* mgr = *shm_mgr;
-#ifdef _WIN32
-    UnmapViewOfFile(mgr->base_address);
-    CloseHandle(mgr->platform_handle);
-#else
-    munmap(mgr->base_address, mgr->size);
-    close(mgr->fd);
-#endif
+    platform_map_unmap_close(mgr->base_address, mgr->size, mgr->platform_handle);
     free(mgr);
     *shm_mgr = NULL;
     return SPM_IP_SUCCESS;
@@ -1233,12 +1016,12 @@ SPM_IP_API spm_ip_error_t spm_ip_shm_deallocate(spm_ip_shm_mgr_t* shm_mgr, void*
         (uintptr_t)blk >= (uintptr_t)shm_mgr->base_address + shm_mgr->size) return SPM_IP_FAILED;
     /* lock */
     uint32_t expected=0;
-    while (!atomic_compare_exchange_weak((atomic_uint*)shm_mgr->global_lock, &expected, 1)) {
+    while (!atomic_compare_exchange_weak((atomic_uint_t*)shm_mgr->global_lock, &expected, 1)) {
         expected=0;
         platform_specific_wait(shm_mgr->global_lock, 1);
     }
     if (blk->flags != 1) {
-        atomic_store((atomic_uint*)shm_mgr->global_lock, 0);
+        atomic_store((atomic_uint_t*)shm_mgr->global_lock, 0);
         return SPM_IP_FAILED;
     }
     blk->flags = 0;
@@ -1249,7 +1032,7 @@ SPM_IP_API spm_ip_error_t spm_ip_shm_deallocate(spm_ip_shm_mgr_t* shm_mgr, void*
     shm_mgr->metadata->allocated_size -= blk->size;
     if (shm_mgr->metadata->alloc_count>0) shm_mgr->metadata->alloc_count--;
     shm_mgr->metadata->checksum = calculate_metadata_checksum(shm_mgr->metadata);
-    atomic_store((atomic_uint*)shm_mgr->global_lock, 0);
+    atomic_store((atomic_uint_t*)shm_mgr->global_lock, 0);
     platform_specific_wake(shm_mgr->global_lock, 1);
     return SPM_IP_SUCCESS;
 }
@@ -1526,12 +1309,7 @@ SPM_IP_API spm_ip_error_t spm_ip_named_mutex_create(spm_ip_shm_mgr_t* shm_mgr, c
     if (register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_MUTEX, name, m->name_offset) != SPM_IP_SUCCESS) {
         /* registration failed, but mutex object still valid; continue */
     }
-#ifdef _WIN32
-    /* Ensure registry/metadata are flushed so a child process that MapViewOfFile
-       immediately after CreateProcess sees the registered entry. Flush the header
-       + reserved region (data_offset) which covers the sync-object registry. */
-    FlushViewOfFile((LPCVOID)shm_mgr->base_address, (SIZE_T)shm_mgr->metadata->data_offset);
-#endif
+    platform_flush(shm_mgr->base_address, (size_t)shm_mgr->metadata->data_offset);
     *mutex = (spm_ip_mutex_t*)m;
     return SPM_IP_SUCCESS;
 }
@@ -1552,8 +1330,8 @@ SPM_IP_API spm_ip_error_t spm_ip_named_mutex_find(spm_ip_shm_mgr_t* shm_mgr, con
     while (waited < MAX_WAIT_MS) {
         {
             uint64_t _t = current_time_ms();
-            uint32_t _cs = atomic_load((atomic_uint*)&shm_mgr->metadata->checksum);
-            uint32_t _sc = atomic_load((atomic_uint*)&shm_mgr->metadata->sync_obj_count);
+            uint32_t _cs = atomic_load((atomic_uint_t*)&shm_mgr->metadata->checksum);
+            uint32_t _sc = atomic_load((atomic_uint_t*)&shm_mgr->metadata->sync_obj_count);
             fprintf(stderr, "spm_ip_named_mutex_find: waited=%dms time=%llu checksum=%u sync_obj_count=%u\n",
                     waited, (unsigned long long)_t, (unsigned)_cs, (unsigned)_sc);
         }
@@ -1567,15 +1345,8 @@ SPM_IP_API spm_ip_error_t spm_ip_named_mutex_find(spm_ip_shm_mgr_t* shm_mgr, con
              */
         }
         /* Sleep briefly and retry */
-#ifdef _WIN32
-        Sleep(SLEEP_MS);
-#else
-        {
-            struct timespec ts = {0, SLEEP_MS * 1000000};
-            nanosleep(&ts, NULL);
-        }
-#endif
-        waited += SLEEP_MS;
+                platform_sleep_ms(SLEEP_MS);
+                waited += SLEEP_MS;
     }
 
     /* fallback: not found or not ready in time */
@@ -1707,8 +1478,8 @@ SPM_IP_API spm_ip_error_t spm_ip_named_mutex_destroy(spm_ip_shm_mgr_t* shm_mgr, 
         if (!p) { release_global_lock(shm_mgr); return SPM_IP_FAILED; }
         struct spm_ip_mutex* mut = (struct spm_ip_mutex*)p;
         /* ensure not locked by someone else */
-        uint32_t owner = atomic_load((atomic_uint*)&mut->owner_pid);
-        uint32_t lock = atomic_load((atomic_uint*)&mut->lock);
+        uint32_t owner = atomic_load((atomic_uint_t*)&mut->owner_pid);
+        uint32_t lock = atomic_load((atomic_uint_t*)&mut->lock);
         if (owner != 0 || lock != 0) { release_global_lock(shm_mgr); return SPM_IP_FAILED; }
         /* mark registry entry invalid and update checksum */
         invalidate_sync_object_entry(shm_mgr, re);
@@ -1798,13 +1569,13 @@ static void spm_ip_recover_crashed_locks(spm_ip_shm_mgr_t* mgr) {
         if (e->type == SPM_IP_SYNC_TYPE_MUTEX && e->object_offset != 0) {
             struct spm_ip_mutex* mut = (struct spm_ip_mutex*)offset_to_ptr(mgr, (spm_ip_shm_offset_t)e->object_offset);
             if (mut) {
-                uint32_t owner = atomic_load((atomic_uint*)&mut->owner_pid);
+                uint32_t owner = atomic_load((atomic_uint_t*)&mut->owner_pid);
                 if (owner != 0 && !is_process_running(owner)) {
                     /* 清除锁状态 */
-                    atomic_store((atomic_uint*)&mut->lock, 0);
+                    atomic_store((atomic_uint_t*)&mut->lock, 0);
                     mut->owner_pid = 0;
                     mut->lock_count = 0;
-                    uint32_t waiters = atomic_load((atomic_uint*)&mut->waiter_count);
+                    uint32_t waiters = atomic_load((atomic_uint_t*)&mut->waiter_count);
                     if (waiters > 0) {
                         platform_specific_wake(&mut->lock, (int)waiters);
                     }
@@ -1820,15 +1591,15 @@ SPM_IP_API spm_ip_error_t spm_ip_mutex_lock(spm_ip_mutex_t* mutex) {
     struct spm_ip_mutex* m = (struct spm_ip_mutex*)mutex;
     uint32_t pid = get_current_pid_u32();
     uint32_t expected = 0;
-    if (atomic_compare_exchange_strong((atomic_uint*)&m->lock, &expected, 1)) {
+    if (atomic_compare_exchange_strong((atomic_uint_t*)&m->lock, &expected, 1)) {
         m->owner_pid = pid; m->lock_count = 1; return SPM_IP_SUCCESS;
     }
     if (m->owner_pid == pid) { if (m->lock_count < UINT32_MAX) { m->lock_count++; return SPM_IP_SUCCESS;} else return SPM_IP_FAILED; }
-    atomic_fetch_add((atomic_uint*)&m->waiter_count, 1);
+    atomic_fetch_add((atomic_uint_t*)&m->waiter_count, 1);
     while (1) {
         expected = 0;
-        if (atomic_compare_exchange_strong((atomic_uint*)&m->lock, &expected, 1)) {
-            atomic_fetch_sub((atomic_uint*)&m->waiter_count, 1);
+        if (atomic_compare_exchange_strong((atomic_uint_t*)&m->lock, &expected, 1)) {
+            atomic_fetch_sub((atomic_uint_t*)&m->waiter_count, 1);
             m->owner_pid = pid; m->lock_count = 1; return SPM_IP_SUCCESS;
         }
         platform_specific_wait(&m->lock, 1);
@@ -1848,13 +1619,13 @@ SPM_IP_API spm_ip_error_t spm_ip_mutex_unlock(spm_ip_mutex_t* mutex) {
     m->lock_count = 0;
 
     /* Decrement waiter count only if there are waiters (avoid underflow). */
-    uint32_t prev_waiters = atomic_load((atomic_uint*)&m->waiter_count);
+    uint32_t prev_waiters = atomic_load((atomic_uint_t*)&m->waiter_count);
     if (prev_waiters > 0) {
-        prev_waiters = atomic_fetch_sub((atomic_uint*)&m->waiter_count, 1);
+        prev_waiters = atomic_fetch_sub((atomic_uint_t*)&m->waiter_count, 1);
     }
 
     /* Release the lock and wake one waiter if present */
-    atomic_store((atomic_uint*)&m->lock, 0);
+    atomic_store((atomic_uint_t*)&m->lock, 0);
     if (prev_waiters > 0) {
         platform_specific_wake(&m->lock, 1);
     }
@@ -1948,10 +1719,7 @@ SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_create(spm_ip_shm_mgr_t* shm_mg
     struct spm_ip_semaphore* s = malloc(sizeof(*s)); s->handle = h; s->name_offset=0;
     /* register name in registry (object_offset unused for OS semaphores) */
     register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_SEMAPHORE, name, 0);
-#ifdef _WIN32
-    /* Ensure registry/metadata flushed so other processes can discover this entry */
-    FlushViewOfFile((LPCVOID)shm_mgr->base_address, (SIZE_T)shm_mgr->metadata->data_offset);
-#endif
+    platform_flush(shm_mgr->base_address, (size_t)shm_mgr->metadata->data_offset);
     *semaphore = (spm_ip_semaphore_t*)s;
     return SPM_IP_SUCCESS;
 #else
@@ -2043,8 +1811,8 @@ SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_find(spm_ip_shm_mgr_t* shm_mgr,
     while (waited < MAX_WAIT_MS) {
         {
             uint64_t _t = current_time_ms();
-            uint32_t _cs = atomic_load((atomic_uint*)&shm_mgr->metadata->checksum);
-            uint32_t _sc = atomic_load((atomic_uint*)&shm_mgr->metadata->sync_obj_count);
+            uint32_t _cs = atomic_load((atomic_uint_t*)&shm_mgr->metadata->checksum);
+            uint32_t _sc = atomic_load((atomic_uint_t*)&shm_mgr->metadata->sync_obj_count);
             fprintf(stderr, "spm_ip_named_semaphore_find: waited=%dms time=%llu checksum=%u sync_obj_count=%u\n",
                     waited, (unsigned long long)_t, (unsigned)_cs, (unsigned)_sc);
         }
@@ -2099,14 +1867,7 @@ SPM_IP_API spm_ip_error_t spm_ip_named_semaphore_find(spm_ip_shm_mgr_t* shm_mgr,
             fprintf(stderr, "named_semaphore_find: registry miss for name='%s' (attempt, waited=%dms)\n", name, waited);
         }
 
-#ifdef _WIN32
-        Sleep(SLEEP_MS);
-#else
-        {
-            struct timespec ts = {0, SLEEP_MS * 1000000};
-            nanosleep(&ts, NULL);
-        }
-#endif
+        platform_sleep_ms(SLEEP_MS);
         waited += SLEEP_MS;
     }
 
@@ -2232,16 +1993,7 @@ SPM_IP_API spm_ip_error_t spm_ip_named_condition_create(spm_ip_shm_mgr_t* shm_mg
     }
     struct spm_ip_condition* c = malloc(sizeof(*c)); c->handle = h; c->name_offset=0;
     register_sync_object(shm_mgr, SPM_IP_SYNC_TYPE_COND, name, 0);
-#ifdef _WIN32
-    /* Ensure registry/metadata flushed before returning (helps CreateProcess + child open) */
-    if (!FlushViewOfFile((LPCVOID)shm_mgr->base_address, (SIZE_T)shm_mgr->metadata->data_offset)) {
-        DWORD gle = GetLastError();
-        fprintf(stderr, "spm_ip_named_condition_create: FlushViewOfFile failed GetLastError=%lu\n", (unsigned long)gle);
-    } else {
-        fprintf(stderr, "spm_ip_named_condition_create: FlushViewOfFile succeeded for metadata (data_offset=%llu)\n",
-                (unsigned long long)shm_mgr->metadata->data_offset);
-    }
-#endif
+    platform_flush(shm_mgr->base_address, (size_t)shm_mgr->metadata->data_offset);
     *condition = (spm_ip_condition_t*)c; return SPM_IP_SUCCESS;
 #else
     /* POSIX: allocate condition object in shared memory so it can be discovered by other processes.
@@ -2326,8 +2078,8 @@ SPM_IP_API spm_ip_error_t spm_ip_named_condition_find(spm_ip_shm_mgr_t* shm_mgr,
     while (waited < MAX_WAIT_MS) {
         {
             uint64_t _t = current_time_ms();
-            uint32_t _cs = atomic_load((atomic_uint*)&shm_mgr->metadata->checksum);
-            uint32_t _sc = atomic_load((atomic_uint*)&shm_mgr->metadata->sync_obj_count);
+            uint32_t _cs = atomic_load((atomic_uint_t*)&shm_mgr->metadata->checksum);
+            uint32_t _sc = atomic_load((atomic_uint_t*)&shm_mgr->metadata->sync_obj_count);
             fprintf(stderr, "spm_ip_named_condition_find: waited=%dms time=%llu checksum=%u sync_obj_count=%u\n",
                     waited, (unsigned long long)_t, (unsigned)_cs, (unsigned)_sc);
         }
@@ -2366,14 +2118,7 @@ SPM_IP_API spm_ip_error_t spm_ip_named_condition_find(spm_ip_shm_mgr_t* shm_mgr,
             fprintf(stderr, "named_condition_find: registry miss for name='%s' (attempt, waited=%dms)\n", name, waited);
         }
 
-#ifdef _WIN32
-        Sleep(SLEEP_MS);
-#else
-        {
-            struct timespec ts = {0, SLEEP_MS * 1000000};
-            nanosleep(&ts, NULL);
-        }
-#endif
+        platform_sleep_ms(SLEEP_MS);
         waited += SLEEP_MS;
     }
 

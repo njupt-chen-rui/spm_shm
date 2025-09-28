@@ -56,18 +56,46 @@ set(LIB_HEADERS
 # Collect C sources under src/ to avoid hard-failing when some example/common files are absent.
 file(GLOB LIB_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/*.c")
 list(REMOVE_DUPLICATES LIB_SOURCES)
-
+ 
 # Ensure required IP shim implementation exists.
 if (NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/spm_ip_shm.c")
     message(FATAL_ERROR "Required source ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_ip_shm.c not found")
 endif()
-
+ 
+# Build source list with conditional platform implementation:
+# - always include the common implementation src/spm_ip_shm.c
+# - append platform-specific implementation (win vs posix) below
+# This keeps other src/*.c files included while ensuring we only compile
+# one platform backend. To add support for a new platform implementation,
+# add a new conditional branch here and provide the corresponding source file.
+set(SPM_IP_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_ip_shm.c
+)
+ 
+# Remove explicit platform files from the generic list (we'll add the correct one below)
+list(REMOVE_ITEM LIB_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_ip_shm.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_ip_shm_posix.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_ip_shm_win.c
+)
+# Append remaining common sources discovered by the glob
+list(APPEND SPM_IP_SOURCES ${LIB_SOURCES})
+ 
+# Platform-specific implementation selection: append the appropriate platform file
+if (WIN32)
+    # Windows-specific implementation
+    list(APPEND SPM_IP_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_ip_shm_win.c)
+else()
+    # POSIX / non-Windows implementation
+    list(APPEND SPM_IP_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/spm_ip_shm_posix.c)
+endif()
+ 
 # Create static library
-add_library(spm_xp_shm_static STATIC ${LIB_SOURCES})
+add_library(spm_xp_shm_static STATIC ${SPM_IP_SOURCES})
 set_target_properties(spm_xp_shm_static PROPERTIES OUTPUT_NAME spm_xp_shm)
-
+ 
 # Create shared library
-add_library(spm_xp_shm_shared SHARED ${LIB_SOURCES})
+add_library(spm_xp_shm_shared SHARED ${SPM_IP_SOURCES})
 set_target_properties(spm_xp_shm_shared PROPERTIES OUTPUT_NAME spm_xp_shm)
 
 # Platform-specific libraries
@@ -75,8 +103,11 @@ if(WIN32)
     target_link_libraries(spm_xp_shm_static PUBLIC kernel32)
     target_link_libraries(spm_xp_shm_shared PUBLIC kernel32)
 else()
-    target_link_libraries(spm_xp_shm_static PUBLIC rt pthread)
-    target_link_libraries(spm_xp_shm_shared PUBLIC rt pthread)
+    # Prefer modern CMake Threads wrapper instead of linking pthread directly.
+    # Threads::Threads will resolve to pthread on POSIX platforms when available.
+    find_package(Threads REQUIRED)
+    target_link_libraries(spm_xp_shm_static PUBLIC rt Threads::Threads)
+    target_link_libraries(spm_xp_shm_shared PUBLIC rt Threads::Threads)
     
     # Add math library if needed
     find_library(M_LIB m)
