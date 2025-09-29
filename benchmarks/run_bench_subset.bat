@@ -28,7 +28,7 @@ echo.
 
 rem Subset parameters
 set "SIZES=16 1024 16384"
-set "THREADS=1 8 32"
+set "THREADS=1 8"
 set "SCENARIOS=alloc_only alloc_free repeat_same repeat_diff"
 set "STRATEGIES=numeric fixed"
 if defined TOTAL_OVERRIDE (
