@@ -2,11 +2,15 @@
 """
 Parse bench stdout/json and produce summary.csv
 
-Behavior ported from the original PowerShell script:
-- Accepts optional directory argument; if not provided auto-detects common result directories.
+Improvements over initial port:
+- Accepts optional directory argument; if not provided auto-detects many common result directories
+  (supports both "bench_results_subset" and "bench_results/subset" styles).
+- If no configured directories found, scans top-level for any bench_results* directory that contains
+  .json or .stdout files.
+- When parsing a target directory, will recursively search for *.stdout and *.json files (handles nested layouts).
 - Prefers parsing *.stdout (may contain JSON embedded), fallback to *.json
 - Produces summary.csv in the chosen directory with the parsed metrics.
-- Prints status lines like: WROTE_SUMMARY:<path> or NO_PARSABLE_RESULTS_FOUND / NO_RESULTS_DIR_FOUND
+- Prints status lines: WROTE_SUMMARY:<path> or NO_PARSABLE_RESULTS_FOUND / NO_RESULTS_DIR_FOUND
 """
 import argparse
 import csv
@@ -17,7 +21,15 @@ import re
 import sys
 from typing import Any, Dict, List, Optional
 
-POSSIBLE_DIRS = ["./bench_results_subset_quick", "./bench_results_subset", "./bench_results"]
+# Candidate directories to probe (cover underscore and subdir variants)
+POSSIBLE_DIRS = [
+    "./bench_results_subset_quick",
+    "./bench_results_subset",
+    "./bench_results/subset",
+    "./bench_results/baseline",
+    "./bench_results",
+    "./bench_results_subset_quick"
+]
 
 CSV_FIELDS = [
     "file",
@@ -41,32 +53,55 @@ CSV_FIELDS = [
     "latencies_count",
 ]
 
-RE_PRIMARY = re.compile(r"_t(?P<t>\d+)_s(?P<s>\d+)_(?P<scenario>.+)_(?P<strategy>numeric|fixed)_r(?P<r>\d+)\.(stdout|json)$")
-RE_FALLBACK = re.compile(r"_t(?P<t>\d+)_s(?P<s>\d+)_(?P<rest>.+)\.(stdout|json)$")
+RE_PRIMARY = re.compile(
+    r"_t(?P<t>\d+)_s(?P<s>\d+)_(?P<scenario>.+)_(?P<strategy>numeric|fixed)_r(?P<r>\d+)\.(stdout|json)$",
+    re.IGNORECASE,
+)
+RE_FALLBACK = re.compile(r"_t(?P<t>\d+)_s(?P<s>\d+)_(?P<rest>.+)\.(stdout|json)$", re.IGNORECASE)
+
 
 def find_dir(provided: Optional[str]) -> Optional[str]:
+    # If explicit provided path and exists, return it
     if provided:
         if os.path.isdir(provided):
             return provided
         return None
+
+    # First check well-known candidates
     for d in POSSIBLE_DIRS:
         if os.path.isdir(d):
             return d
+
+    # Fallback: search for any top-level directory that starts with "bench_results"
+    for entry in sorted(os.listdir(".")):
+        if entry.lower().startswith("bench_results") and os.path.isdir(entry):
+            # ensure it contains some json/stdout files (recursively)
+            for root, _, files in os.walk(entry):
+                for fn in files:
+                    if fn.lower().endswith(".json") or fn.lower().endswith(".stdout"):
+                        return entry
     return None
+
 
 def extract_json_from_text(text: str) -> Optional[str]:
     first = text.find("{")
     last = text.rfind("}")
     if first == -1 or last == -1 or last < first:
         return None
-    return text[first:last+1]
+    return text[first : last + 1]
+
 
 def safe_get(obj: Dict[str, Any], key: str):
     if not isinstance(obj, dict):
         return None
     return obj.get(key, None)
 
+
 def parse_file(path: str, is_stdout: bool) -> Optional[Dict[str, Any]]:
+    """
+    Robust parse: try direct JSON parse first; if that fails, attempt to extract a JSON
+    substring from the file text (useful when stdout was saved into a .json file).
+    """
     name = os.path.basename(path)
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -74,18 +109,25 @@ def parse_file(path: str, is_stdout: bool) -> Optional[Dict[str, Any]]:
     except Exception:
         return None
 
-    if is_stdout:
+    parsed = None
+
+    # 1) Try direct JSON parse of whole file (covers normal .json outputs)
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        parsed = None
+
+    # 2) If direct parse failed, try extracting JSON object from text (covers stdout-in-json files)
+    if parsed is None:
         json_text = extract_json_from_text(text)
         if not json_text:
             return None
-    else:
-        json_text = text
+        try:
+            parsed = json.loads(json_text)
+        except Exception:
+            return None
 
-    try:
-        parsed = json.loads(json_text)
-    except Exception:
-        return None
-
+    # At this point we have a parsed JSON object
     m = RE_PRIMARY.search(name)
     if m:
         threads = m.group("t")
@@ -136,6 +178,20 @@ def parse_file(path: str, is_stdout: bool) -> Optional[Dict[str, Any]]:
     }
     return row
 
+
+def gather_sources(target_dir: str):
+    # Try non-recursive first, then recursive if nothing found
+    stdout_files = sorted(glob.glob(os.path.join(target_dir, "*.stdout")))
+    json_files = sorted(glob.glob(os.path.join(target_dir, "*.json")))
+
+    if not stdout_files and not json_files:
+        # recursive search
+        stdout_files = sorted(glob.glob(os.path.join(target_dir, "**", "*.stdout"), recursive=True))
+        json_files = sorted(glob.glob(os.path.join(target_dir, "**", "*.json"), recursive=True))
+
+    return stdout_files, json_files
+
+
 def main():
     parser = argparse.ArgumentParser(description="Parse bench stdout/json and produce summary.csv")
     parser.add_argument("dir", nargs="?", default="")
@@ -146,8 +202,7 @@ def main():
         print("NO_RESULTS_DIR_FOUND")
         sys.exit(1)
 
-    stdout_files = sorted(glob.glob(os.path.join(target_dir, "*.stdout")))
-    json_files = sorted(glob.glob(os.path.join(target_dir, "*.json")))
+    stdout_files, json_files = gather_sources(target_dir)
 
     if stdout_files:
         sources = stdout_files
@@ -167,7 +222,7 @@ def main():
 
     if rows:
         # sort by threads,size,scenario,strategy,repeat (string sort is ok)
-        rows.sort(key=lambda r: (r.get("threads",""), r.get("size",""), r.get("scenario",""), r.get("strategy",""), r.get("repeat","")))
+        rows.sort(key=lambda r: (r.get("threads", ""), r.get("size", ""), r.get("scenario", ""), r.get("strategy", ""), r.get("repeat", "")))
         out_csv = os.path.join(target_dir, "summary.csv")
         try:
             with open(out_csv, "w", newline="", encoding="utf-8") as f:
@@ -185,6 +240,7 @@ def main():
             print("NO_PARSABLE_RESULTS_FOUND")
     else:
         print("NO_PARSABLE_RESULTS_FOUND")
+
 
 if __name__ == "__main__":
     main()

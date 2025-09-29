@@ -5,6 +5,15 @@
  * 包括内存分配、命名分配、互斥量、信号量和条件变量等同步原语。
  */
 
+/* Enable POSIX feature test macros on non-Windows platforms so symbols like
+ * CLOCK_MONOTONIC, pthread_condattr_setpshared and sem_t are exposed by headers.
+ */
+#ifndef _WIN32
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 199309L
+#  endif
+#endif
+
 /* 确保在 Windows 上构建库时定义 SPM_XP_SHM_EXPORTS，这样函数会被导出（dllexport）
  * 而不是导入（dllimport）。如果构建系统已经定义了这个宏，则此操作无效。
  */
@@ -22,6 +31,19 @@
 #include <stdint.h>
 #include <time.h>
 #include <errno.h>
+
+#ifndef _WIN32
+/* POSIX-specific headers required by the common implementation:
+ * - pthread.h: pthread types and functions used for condition/mutex inline objects
+ * - semaphore.h: sem_t and sem_* APIs for inline/system semaphores
+ * - unistd.h / sys/types.h / signal.h: getpid, kill and related types
+ */
+#include <pthread.h>
+#include <semaphore.h>
+#include <unistd.h>
+#include <sys/types.h>
+#include <signal.h>
+#endif
 
 /* 插桩：跨平台高精度时间（纳秒）用于测量锁等待/持有和 find_free_block 耗时
  * 实现放在源文件中以避免修改公共头文件。
