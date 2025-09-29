@@ -2,3 +2,4 @@
 win_build/
 .vscode
 bench_results/
+reference/
