@@ -47,6 +47,8 @@ else()
     message(FATAL_ERROR "Unsupported platform")
 endif()
 
+find_package(Threads REQUIRED)
+
 # Source files
 set(LIB_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/spm_xp_shm.h
@@ -344,6 +346,33 @@ if(BUILD_EXAMPLES)
             target_link_libraries(${EXAMPLE_NAME} spm_xp_shm_static)
         endif()
     endforeach()
+endif()
+#
+# Benchmarks: build optional benchmark executable(s)
+#
+option(BUILD_BENCHMARKS "Build benchmark programs" ON)
+if(BUILD_BENCHMARKS)
+# Optional Windows-specific benchmark target
+    if(WIN32)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/spm_ip_named_alloc_bench.c")
+            add_executable(spm_ip_named_alloc_bench ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/spm_ip_named_alloc_bench.c)
+            target_link_libraries(spm_ip_named_alloc_bench spm_xp_shm_static Threads::Threads Psapi)
+            target_include_directories(spm_ip_named_alloc_bench PRIVATE
+                $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            )
+            install(TARGETS spm_ip_named_alloc_bench RUNTIME DESTINATION bin)
+        endif()
+    else()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/spm_ip_named_alloc_bench.c")
+            add_executable(spm_ip_named_alloc_bench ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/spm_ip_named_alloc_bench.c)
+            target_link_libraries(spm_ip_named_alloc_bench spm_xp_shm_static Threads::Threads)
+            target_include_directories(spm_ip_named_alloc_bench PRIVATE
+                $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            )
+            # Install benchmark binary for convenience
+            install(TARGETS spm_ip_named_alloc_bench RUNTIME DESTINATION bin)
+        endif()
+    endif()
 endif()
 
 # Installation rules

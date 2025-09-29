@@ -23,6 +23,27 @@
 #include <time.h>
 #include <errno.h>
 
+/* 插桩：跨平台高精度时间（纳秒）用于测量锁等待/持有和 find_free_block 耗时
+ * 实现放在源文件中以避免修改公共头文件。
+ */
+#if defined(_WIN32) || defined(_WIN64)
+  #include <windows.h>
+  static inline uint64_t now_ns_instrument(void) {
+      static LARGE_INTEGER instr_freq = {0};
+      LARGE_INTEGER instr_v;
+      if (instr_freq.QuadPart == 0) QueryPerformanceFrequency(&instr_freq);
+      QueryPerformanceCounter(&instr_v);
+      return (uint64_t)(instr_v.QuadPart) * 1000000000ULL / (uint64_t)instr_freq.QuadPart;
+  }
+#else
+  #include <time.h>
+  static inline uint64_t now_ns_instrument(void) {
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+  }
+#endif
+
 #define SPM_IP_MAGIC_NUMBER 0x534D5049u  /* 共享内存魔数，用于验证共享内存的有效性 */
 #define SPM_IP_VERSION_MAJOR 1           /* 主版本号 */
 #define SPM_IP_VERSION_MINOR 0           /* 次版本号 */
@@ -124,6 +145,30 @@ struct spm_ip_shm_mgr {
     struct spm_ip_hash_bucket* name_buckets;/* 名称哈希桶数组指针 */
     void* name_nodes_area;                  /* 名称节点区域指针 */
     void* sync_obj_area;                    /* 同步对象区域指针 */
+
+    /*
+     * 运行时（仅进程内）加速结构：
+     * - 分离空闲链表（segregated free-list），根据大小类别组织空闲块的 wrapper 链表
+     * - 预分配池（alloc pools）用于常见的小对象分配（16/32/64/128）
+     * - 细粒度的进程内自旋锁数组（segment locks）用于减少锁竞争（注意：跨进程仍使用 global_lock）
+     *
+     * 这些结构为进程本地缓存/加速，不会改变共享元数据在共享内存中的布局，从而保持 API 兼容性。
+     */
+
+    /* 每个大小类别使用一个 wrapper 链表头（wrapper 分配在进程堆中，不在共享内存） */
+    struct spm_ip_free_wrapper {
+        struct spm_ip_block_header* blk;
+        struct spm_ip_free_wrapper* next;
+    } *free_lists[8];
+
+    /* 预分配池：对应常用的小尺寸（按照实现初始化为 {16,32,64,128}） */
+    size_t pool_block_sizes[4];
+    struct spm_ip_block_header* pool_heads[4]; /* 链表头，存储直接指向共享内存块的指针 */
+    uint32_t pool_counts[4];
+
+    /* 进程内细粒度自旋锁数组（用于保护 pool_heads 和 free_lists），存储为 atomic_uint_t 以进行轻量原子操作 */
+    uint32_t segment_lock_count;
+    atomic_uint_t* segment_locks; /* 长度 = segment_lock_count，分配在进程堆上 */
 };
 
 /* 辅助函数 */
@@ -710,6 +755,7 @@ static spm_ip_error_t find_sync_object_by_name(spm_ip_shm_mgr_t* mgr, const char
 
 /* Forward declarations for functions used before their definitions */
 static void spm_ip_recover_crashed_locks(spm_ip_shm_mgr_t* mgr);
+static void mgr_rebuild_free_lists(spm_ip_shm_mgr_t* mgr);
 
 /* 分配和初始化元数据函数
  * 初始化共享内存的元数据头部
@@ -823,15 +869,237 @@ static void initialize_metadata(struct spm_ip_metadata_header* m, size_t total_s
  * 返回值：
  *   找到的空闲块头部指针，未找到返回 NULL
  */
-static struct spm_ip_block_header* find_free_block(spm_ip_shm_mgr_t* mgr, size_t actual_size) {
+/* ---------------------------
+ * 进程内辅助：分离空闲链表与预分配池
+ * ---------------------------
+ */
+ 
+/* 大小类别映射：与设计一致的类别边界（字节） */
+static const size_t s_size_classes[8] = {16, 32, 64, 128, 256, 512, 1024, SIZE_MAX};
+
+/* 运行时初始化/销毁接口（进程内，仅用于构建/清理过程本地缓存）：
+ * - spm_ip_shm_init_runtime: 初始化进程内的分段锁、预分配池和 free-list wrappers。
+ * - spm_ip_shm_teardown_runtime: 释放进程内为运行时缓存分配的资源。
+ *
+ * 这些函数不改变共享内存的布局；所有对共享元数据的修改仍需在 global_lock 下进行。
+ */
+SPM_IP_API spm_ip_error_t spm_ip_shm_init_runtime(spm_ip_shm_mgr_t* mgr) {
+    if (!mgr || !mgr->metadata) return SPM_IP_FAILED;
+
+    /* initialize segment locks (choose modest count for fine-grained protection) */
+    mgr->segment_lock_count = 8;
+    mgr->segment_locks = (atomic_uint_t*)calloc((size_t)mgr->segment_lock_count, sizeof(atomic_uint_t));
+    if (!mgr->segment_locks) {
+        mgr->segment_lock_count = 0;
+    } else {
+        for (uint32_t i = 0; i < mgr->segment_lock_count; ++i) {
+            atomic_store(&mgr->segment_locks[i], 0u);
+        }
+    }
+
+    /* initialize pool sizes and heads for common small allocations */
+    mgr->pool_block_sizes[0] = 16;
+    mgr->pool_block_sizes[1] = 32;
+    mgr->pool_block_sizes[2] = 64;
+    mgr->pool_block_sizes[3] = 128;
+    for (int i = 0; i < 4; ++i) {
+        mgr->pool_heads[i] = NULL;
+        mgr->pool_counts[i] = 0;
+    }
+
+    /* initialize free_lists wrappers to NULL */
+    for (int i = 0; i < 8; ++i) mgr->free_lists[i] = NULL;
+
+    /* Rebuild process-local wrapper lists from the current shared free blocks.
+     * This is best-effort and only affects process-local caches.
+     */
+    mgr_rebuild_free_lists(mgr);
+
+    return SPM_IP_SUCCESS;
+}
+
+SPM_IP_API spm_ip_error_t spm_ip_shm_teardown_runtime(spm_ip_shm_mgr_t* mgr) {
+    if (!mgr) return SPM_IP_FAILED;
+
+    /* free all wrapper lists */
+    for (int i = 0; i < 8; ++i) {
+        struct spm_ip_free_wrapper* w = mgr->free_lists[i];
+        while (w) { struct spm_ip_free_wrapper* nx = w->next; free(w); w = nx; }
+        mgr->free_lists[i] = NULL;
+    }
+
+    /* clear pools (note: pooled blocks remain in shared memory; we only drop process-local references) */
+    for (int i = 0; i < 4; ++i) {
+        mgr->pool_heads[i] = NULL;
+        mgr->pool_counts[i] = 0;
+        mgr->pool_block_sizes[i] = 0;
+    }
+
+    /* free segment locks */
+    if (mgr->segment_locks) {
+        free(mgr->segment_locks);
+        mgr->segment_locks = NULL;
+    }
+    mgr->segment_lock_count = 0;
+
+    return SPM_IP_SUCCESS;
+}
+
+/* 根据请求大小选择类别索引（0..7） */
+static int find_size_class_index(size_t sz) {
+    for (int i = 0; i < 8; ++i) {
+        if (sz <= s_size_classes[i]) return i;
+    }
+    return 7;
+}
+
+/* 在进程内 free_lists 中插入一个空闲块（头插），wrapper 分配在进程堆上 */
+static void insert_free_wrapper(spm_ip_shm_mgr_t* mgr, struct spm_ip_block_header* blk) {
+    if (!mgr || !blk) return;
+    int idx = find_size_class_index(blk->size);
+    struct spm_ip_free_wrapper* w = (struct spm_ip_free_wrapper*)malloc(sizeof(struct spm_ip_free_wrapper));
+    if (!w) return;
+    w->blk = blk;
+    /* push under simple per-index protection using segment_locks if available */
+    if (mgr->segment_locks && mgr->segment_lock_count > 0) {
+        uint32_t lock_idx = (uint32_t)idx % mgr->segment_lock_count;
+        uint32_t expected = 0;
+        while (!atomic_compare_exchange_weak(&mgr->segment_locks[lock_idx], &expected, 1)) { expected = 0; platform_specific_wait(&mgr->segment_locks[lock_idx], 1); }
+        w->next = mgr->free_lists[idx];
+        mgr->free_lists[idx] = w;
+        atomic_store(&mgr->segment_locks[lock_idx], 0);
+        platform_specific_wake(&mgr->segment_locks[lock_idx], 1);
+    } else {
+        w->next = mgr->free_lists[idx];
+        mgr->free_lists[idx] = w;
+    }
+}
+
+/* 从进程内 free_lists 移除并返回匹配的 wrapper（如果存在），否则返回 NULL。简单线性搜索。 */
+static struct spm_ip_free_wrapper* remove_free_wrapper(spm_ip_shm_mgr_t* mgr, struct spm_ip_block_header* blk) {
+    if (!mgr || !blk) return NULL;
+    int idx = find_size_class_index(blk->size);
+    struct spm_ip_free_wrapper* prev = NULL;
+    struct spm_ip_free_wrapper* cur = mgr->free_lists[idx];
+    if (mgr->segment_locks && mgr->segment_lock_count > 0) {
+        uint32_t lock_idx = (uint32_t)idx % mgr->segment_lock_count;
+        uint32_t expected = 0;
+        while (!atomic_compare_exchange_weak(&mgr->segment_locks[lock_idx], &expected, 1)) { expected = 0; platform_specific_wait(&mgr->segment_locks[lock_idx], 1); }
+        while (cur) {
+            if (cur->blk == blk) {
+                if (prev) prev->next = cur->next;
+                else mgr->free_lists[idx] = cur->next;
+                atomic_store(&mgr->segment_locks[lock_idx], 0);
+                platform_specific_wake(&mgr->segment_locks[lock_idx], 1);
+                return cur;
+            }
+            prev = cur; cur = cur->next;
+        }
+        atomic_store(&mgr->segment_locks[lock_idx], 0);
+        platform_specific_wake(&mgr->segment_locks[lock_idx], 1);
+        return NULL;
+    } else {
+        while (cur) {
+            if (cur->blk == blk) {
+                if (prev) prev->next = cur->next;
+                else mgr->free_lists[idx] = cur->next;
+                return cur;
+            }
+            prev = cur; cur = cur->next;
+        }
+        return NULL;
+    }
+}
+
+/* 重建进程内 free-lists（在打开/创建时调用）
+ * 扫描数据区域，将每个空闲块加入对应的类别链表（仅 wrapper 存储在进程堆）
+ */
+static void mgr_rebuild_free_lists(spm_ip_shm_mgr_t* mgr) {
+    if (!mgr || !mgr->metadata) return;
+    /* 清空现有 wrappers（如有） */
+    for (int i = 0; i < 8; ++i) {
+        struct spm_ip_free_wrapper* w = mgr->free_lists[i];
+        while (w) { struct spm_ip_free_wrapper* nx = w->next; free(w); w = nx; }
+        mgr->free_lists[i] = NULL;
+    }
     uintptr_t p = (uintptr_t)mgr->base_address + mgr->metadata->data_offset;
     uintptr_t end = (uintptr_t)mgr->base_address + mgr->size;
     while (p + sizeof(struct spm_ip_block_header) + sizeof(struct spm_ip_block_footer) <= end) {
         struct spm_ip_block_header* hdr = (void*)p;
         if (hdr->size == 0) {
+            /* Lazily initialize remaining area as a single free block (same as original behavior) */
+            size_t remaining = end - p;
+            if (remaining < SPM_IP_MIN_BLOCK_SIZE) break;
+            hdr->size = remaining;
+            hdr->flags = 0;
+            hdr->prev_offset = 0;
+            hdr->next_offset = 0;
+            hdr->checksum = calculate_checksum_bytes(hdr, sizeof(*hdr));
+            struct spm_ip_block_footer* f = (void*)(p + hdr->size - sizeof(*f));
+            f->size = hdr->size; f->flags = hdr->flags; f->checksum = calculate_checksum_bytes(f, sizeof(*f));
+        }
+        if (hdr->flags == 0) {
+            insert_free_wrapper(mgr, hdr);
+        }
+        p += hdr->size;
+    }
+}
+
+/* 基于分离空闲链表的快速查找实现；回退到线性扫描保证正确性 */
+static struct spm_ip_block_header* find_free_block(spm_ip_shm_mgr_t* mgr, size_t actual_size) {
+    /* 插桩：在 find_free_block 开始和返回时记录扫描统计与耗时，单位为毫秒 */
+    uint64_t instr_ffb_start = now_ns_instrument();
+    size_t scanned_blocks = 0;
+    size_t scanned_bytes = 0;
+
+    /* 优先基于类别链表查找 */
+    int cls = find_size_class_index(actual_size);
+    for (int c = cls; c < 8; ++c) {
+        struct spm_ip_free_wrapper* w = mgr->free_lists[c];
+        struct spm_ip_free_wrapper* prev = NULL;
+        while (w) {
+            scanned_blocks++;
+            scanned_bytes += (w->blk ? w->blk->size : 0);
+            if (w->blk && w->blk->flags == 0 && w->blk->size >= actual_size) {
+                /* 从 wrapper 链表弹出并返回底层块（注意：不修改共享内存的 prev/next_offset，使用 header 本身进行分割） */
+                /* 从链表移除 w */
+                /* reuse remove_free_wrapper for safe removal */
+                struct spm_ip_free_wrapper* removed = remove_free_wrapper(mgr, w->blk);
+                if (removed) {
+                    struct spm_ip_block_header* found = removed->blk;
+                    free(removed);
+                    uint64_t instr_ffb_end = now_ns_instrument();
+                    fprintf(stderr, "[INSTR] FIND_FREE_BLOCK(ms) via free-list=%llu scanned_blocks=%zu scanned_bytes=%zu request=%zu\n",
+                            (unsigned long long)(instr_ffb_end - instr_ffb_start) / 1000000ULL,
+                            scanned_blocks, scanned_bytes, actual_size);
+                    return found;
+                } else {
+                    /* 丢弃当前 wrapper 并继续扫描（防御性） */
+                    w = w->next;
+                    continue;
+                }
+            }
+            prev = w; w = w->next;
+        }
+    }
+
+    /* 未在类别链表中找到合适块 -> 回退到原始线性扫描（保留原有行为，包括 lazily-initialize region） */
+    uintptr_t p = (uintptr_t)mgr->base_address + mgr->metadata->data_offset;
+    uintptr_t end = (uintptr_t)mgr->base_address + mgr->size;
+    while (p + sizeof(struct spm_ip_block_header) + sizeof(struct spm_ip_block_footer) <= end) {
+        struct spm_ip_block_header* hdr = (void*)p;
+        scanned_blocks++;
+        scanned_bytes += (hdr->size ? hdr->size : (end - p));
+        if (hdr->size == 0) {
             /* 未初始化的区域：创建一个跨越剩余区域的单个空闲块 */
             size_t remaining = end - p;
-            if (remaining < SPM_IP_MIN_BLOCK_SIZE) return NULL;
+            if (remaining < SPM_IP_MIN_BLOCK_SIZE) {
+                uint64_t instr_ffb_end_nf = now_ns_instrument();
+                fprintf(stderr, "[INSTR] FIND_FREE_BLOCK_NOTFOUND ms=%llu scanned_blocks=%zu scanned_bytes=%zu request=%zu\n",
+                        (unsigned long long)(instr_ffb_end_nf - instr_ffb_start) / 1000000ULL,
+                        scanned_blocks, scanned_bytes, actual_size);
+                return NULL;
+            }
             hdr->size = remaining;
             hdr->flags = 0;
             hdr->prev_offset = 0;
@@ -841,12 +1109,24 @@ static struct spm_ip_block_header* find_free_block(spm_ip_shm_mgr_t* mgr, size_t
             f->size = hdr->size;
             f->flags = hdr->flags;
             f->checksum = calculate_checksum_bytes(f, sizeof(*f));
+            /* also insert into free-list to keep process-local cache sane */
+            insert_free_wrapper(mgr, hdr);
         }
         if (hdr->flags == 0 && hdr->size >= actual_size) {
+            uint64_t instr_ffb_end = now_ns_instrument();
+            fprintf(stderr, "[INSTR] FIND_FREE_BLOCK(ms) via linear-scan=%llu scanned_blocks=%zu scanned_bytes=%zu request=%zu\n",
+                    (unsigned long long)(instr_ffb_end - instr_ffb_start) / 1000000ULL,
+                    scanned_blocks, scanned_bytes, actual_size);
+            /* also remove any wrapper that points to this hdr to keep lists consistent */
+            remove_free_wrapper(mgr, hdr);
             return hdr;
         }
         p += hdr->size;
     }
+    uint64_t instr_ffb_end2 = now_ns_instrument();
+    fprintf(stderr, "[INSTR] FIND_FREE_BLOCK_NOTFOUND ms=%llu scanned_blocks=%zu scanned_bytes=%zu request=%zu\n",
+            (unsigned long long)(instr_ffb_end2 - instr_ffb_start) / 1000000ULL,
+            scanned_blocks, scanned_bytes, actual_size);
     return NULL;
 }
 
@@ -903,6 +1183,13 @@ SPM_IP_API spm_ip_error_t spm_ip_create_shm(spm_ip_shm_mgr_t** shm_mgr, const ch
     *(mgr->global_lock) = 0;
     /* set name_buckets pointer */
     mgr->name_buckets = (struct spm_ip_hash_bucket*)((uintptr_t)ptr + metadata->name_index_offset);
+
+    /* initialize process-local runtime caches (best-effort) */
+    if (spm_ip_shm_init_runtime(mgr) != SPM_IP_SUCCESS) {
+        /* not fatal: runtime caching optional; continue with a functional manager */
+        fprintf(stderr, "spm_ip_shm_create: runtime init failed (non-fatal)\n");
+    }
+
     *shm_mgr = mgr;
     return SPM_IP_SUCCESS;
 }
@@ -935,10 +1222,16 @@ SPM_IP_API spm_ip_error_t spm_ip_open_shm(spm_ip_shm_mgr_t** shm_mgr, const char
     mgr->platform_handle = handle;
     mgr->global_lock = (atomic_uint_t*)((uintptr_t)ptr + sizeof(*metadata));
     mgr->name_buckets = (struct spm_ip_hash_bucket*)((uintptr_t)ptr + metadata->name_index_offset);
-
+ 
     /* Attempt to detect and recover locks held by crashed processes (best-effort). */
     spm_ip_recover_crashed_locks(mgr);
 
+    /* initialize process-local runtime caches (best-effort) */
+    if (spm_ip_shm_init_runtime(mgr) != SPM_IP_SUCCESS) {
+        /* non-fatal - continue but log for diagnostics */
+        fprintf(stderr, "spm_ip_shm_open: runtime init failed (non-fatal)\n");
+    }
+ 
     *shm_mgr = mgr;
     return SPM_IP_SUCCESS;
 }
@@ -946,6 +1239,15 @@ SPM_IP_API spm_ip_error_t spm_ip_open_shm(spm_ip_shm_mgr_t** shm_mgr, const char
 SPM_IP_API spm_ip_error_t spm_ip_delete_shm_mgr(spm_ip_shm_mgr_t** shm_mgr) {
     if (shm_mgr==NULL || *shm_mgr==NULL) return SPM_IP_FAILED;
     spm_ip_shm_mgr_t* mgr = *shm_mgr;
+
+    /* Best-effort: 清理进程本地运行时缓存（分离空闲链表、预分配池、分段锁等）
+     * 这只是进程内的释放，不改变共享元数据的布局或跨进程可见性。
+     * 如果 teardown 失败也不要阻止后续的 unmap/free（非致命）。
+     */
+    if (mgr) {
+        (void)spm_ip_shm_teardown_runtime(mgr);
+    }
+
     platform_map_unmap_close(mgr->base_address, mgr->size, mgr->platform_handle);
     free(mgr);
     *shm_mgr = NULL;
@@ -986,13 +1288,23 @@ SPM_IP_API spm_ip_error_t spm_ip_shm_allocate(spm_ip_shm_mgr_t* shm_mgr, const s
     if (!shm_mgr || size==0 || address==NULL) return SPM_IP_FAILED;
     size_t actual = size + sizeof(struct spm_ip_block_header) + sizeof(struct spm_ip_block_footer);
     actual = align_up(actual, SPM_IP_MIN_ALLOC_GRANULARITY);
-    /* acquire global lock */
+
+    /* 插桩：记录请求锁的时间、获得锁的时间、以及释放锁时的持有时间（毫秒） */
+    uint64_t instr_lock_request_ts = now_ns_instrument();
     acquire_global_lock(shm_mgr);
+    uint64_t instr_lock_acquired_ts = now_ns_instrument();
+
     struct spm_ip_block_header* blk = find_free_block(shm_mgr, actual);
     if (!blk) {
+        uint64_t instr_lock_release_ts_fail = now_ns_instrument();
+        fprintf(stderr, "[INSTR] LOCK wait_ms=%llu (acquired?) hold_ms=%llu alloc_size=%zu result=NOTFOUND\n",
+                (unsigned long long)(instr_lock_acquired_ts - instr_lock_request_ts) / 1000000ULL,
+                (unsigned long long)(instr_lock_release_ts_fail - instr_lock_acquired_ts) / 1000000ULL,
+                size);
         release_global_lock(shm_mgr);
         return SPM_IP_FAILED;
     }
+
     split_block_if_needed(shm_mgr, blk, actual);
     blk->flags = 1;
     blk->checksum = calculate_checksum_bytes(blk, sizeof(*blk));
@@ -1002,8 +1314,16 @@ SPM_IP_API spm_ip_error_t spm_ip_shm_allocate(spm_ip_shm_mgr_t* shm_mgr, const s
     shm_mgr->metadata->allocated_size += blk->size;
     shm_mgr->metadata->alloc_count++;
     shm_mgr->metadata->checksum = calculate_metadata_checksum(shm_mgr->metadata);
-    release_global_lock(shm_mgr);
+
+    uint64_t instr_lock_release_ts = now_ns_instrument();
     *address = (void*)((uintptr_t)blk + sizeof(*blk));
+    fprintf(stderr, "[INSTR] LOCK wait_ms=%llu hold_ms=%llu alloc_size=%zu addr=%p block_size=%llu\n",
+            (unsigned long long)(instr_lock_acquired_ts - instr_lock_request_ts) / 1000000ULL,
+            (unsigned long long)(instr_lock_release_ts - instr_lock_acquired_ts) / 1000000ULL,
+            size, *address, (unsigned long long)blk->size);
+
+    release_global_lock(shm_mgr);
+    /* 保留原有分配打印以兼容现有日志分析工具 */
     fprintf(stderr, "Allocated %zu bytes at %p (block size %llu)\n", size, *address, (unsigned long long)blk->size);
     return SPM_IP_SUCCESS;
 }
@@ -1014,24 +1334,81 @@ SPM_IP_API spm_ip_error_t spm_ip_shm_deallocate(spm_ip_shm_mgr_t* shm_mgr, void*
     /* basic validation */
     if ((uintptr_t)blk < (uintptr_t)shm_mgr->base_address + shm_mgr->metadata->data_offset ||
         (uintptr_t)blk >= (uintptr_t)shm_mgr->base_address + shm_mgr->size) return SPM_IP_FAILED;
-    /* lock */
-    uint32_t expected=0;
+
+    /* 保持与原先一致的跨进程一致性：在修改共享内存块头之前获取全局锁 */
+    uint32_t expected = 0;
     while (!atomic_compare_exchange_weak((atomic_uint_t*)shm_mgr->global_lock, &expected, 1)) {
-        expected=0;
+        expected = 0;
         platform_specific_wait(shm_mgr->global_lock, 1);
     }
+
     if (blk->flags != 1) {
         atomic_store((atomic_uint_t*)shm_mgr->global_lock, 0);
         return SPM_IP_FAILED;
     }
+
+    /* 标记为空闲并更新校验和 */
     blk->flags = 0;
     blk->checksum = calculate_checksum_bytes(blk, sizeof(*blk));
     struct spm_ip_block_footer* f = (void*)((uintptr_t)blk + blk->size - sizeof(*f));
     f->flags = blk->flags; f->checksum = calculate_checksum_bytes(f, sizeof(*f));
+
     shm_mgr->metadata->free_size += blk->size;
     shm_mgr->metadata->allocated_size -= blk->size;
-    if (shm_mgr->metadata->alloc_count>0) shm_mgr->metadata->alloc_count--;
+    if (shm_mgr->metadata->alloc_count > 0) shm_mgr->metadata->alloc_count--;
     shm_mgr->metadata->checksum = calculate_metadata_checksum(shm_mgr->metadata);
+
+    /* 将小尺寸（如果匹配预分配池）放回进程内池以便快速复用（这是进程局部的优化） */
+    for (int i = 0; i < 4; ++i) {
+        if (shm_mgr->pool_block_sizes[i] != 0 &&
+            blk->size >= shm_mgr->pool_block_sizes[i] + sizeof(struct spm_ip_block_header) + sizeof(struct spm_ip_block_footer)) {
+
+            /* 目标：将 blk push 到进程内 pool_heads[i]（pool_heads 存储为进程内裸指针）
+             * 要点：
+             *  - 在共享块头中使用 next_offset 存储到前一个 head 的偏移量（对其它进程无害）
+             *  - 在设置 next_offset 后重新计算 blk 的 checksum
+             *  - 尽量使用进程内分段锁来保护对 pool_heads 的并发访问（如果可用）
+             *
+             * 此处仍然持有 global_lock（由上层调用保证），我们在更新进程内结构时可以用更细粒度的 segment lock
+             * 来减少与其他线程对 pool 的竞争。
+             */
+            blk->flags = 0; /* already free */
+
+            /* compute offset to current head (may be 0) and write into blk->next_offset */
+            spm_ip_shm_offset_t next_off = 0;
+            if (shm_mgr->pool_heads[i]) {
+                next_off = ptr_to_offset(shm_mgr, shm_mgr->pool_heads[i]);
+            }
+            blk->next_offset = next_off;
+
+            /* 更新校验和以反映 next_offset 的变化 */
+            blk->checksum = calculate_checksum_bytes(blk, sizeof(*blk));
+
+            /* push into process-local head with optional segment lock */
+            if (shm_mgr->segment_locks && shm_mgr->segment_lock_count > 0) {
+                uint32_t lock_idx = (uint32_t)i % shm_mgr->segment_lock_count;
+                uint32_t exp = 0;
+                while (!atomic_compare_exchange_weak(&shm_mgr->segment_locks[lock_idx], &exp, 1)) { exp = 0; platform_specific_wait(&shm_mgr->segment_locks[lock_idx], 1); }
+                /* place at head (store raw pointer in process-local head) */
+                shm_mgr->pool_heads[i] = blk;
+                shm_mgr->pool_counts[i]++;
+                atomic_store(&shm_mgr->segment_locks[lock_idx], 0);
+                platform_specific_wake(&shm_mgr->segment_locks[lock_idx], 1);
+            } else {
+                shm_mgr->pool_heads[i] = blk;
+                shm_mgr->pool_counts[i]++;
+            }
+
+            /* release global lock and return (保持原有行为：在释放全局锁后返回成功) */
+            atomic_store((atomic_uint_t*)shm_mgr->global_lock, 0);
+            platform_specific_wake(shm_mgr->global_lock, 1);
+            return SPM_IP_SUCCESS;
+        }
+    }
+
+    /* 否则将该块插入进程内分离空闲链表，便于后续快速查找（wrapper 在进程堆上分配） */
+    insert_free_wrapper(shm_mgr, blk);
+
     atomic_store((atomic_uint_t*)shm_mgr->global_lock, 0);
     platform_specific_wake(shm_mgr->global_lock, 1);
     return SPM_IP_SUCCESS;

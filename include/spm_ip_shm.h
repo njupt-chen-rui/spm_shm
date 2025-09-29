@@ -25,11 +25,30 @@ extern "C" {
 typedef enum { SPM_IP_SUCCESS = 0, SPM_IP_FAILED = -1 } spm_ip_error_t;
 
 /* 不透明管理器和同步类型定义 */
-typedef struct spm_ip_shm_mgr spm_ip_shm_mgr_t;        /* 共享内存管理器类型 */
+typedef struct spm_ip_shm_mgr spm_ip_shm_mgr_t;        /* 共享内存管理器类型 (不透明) */
 typedef size_t spm_ip_shm_offset_t;                    /* 共享内存偏移量类型 */
 typedef struct spm_ip_mutex spm_ip_mutex_t;            /* 互斥量类型 */
 typedef struct spm_ip_semaphore spm_ip_semaphore_t;    /* 信号量类型 */
 typedef struct spm_ip_condition spm_ip_condition_t;    /* 条件变量类型 */
+
+/* 运行时优化相关常量（仅用于可选初始化/测试）
+ * - 这些定义仅用于运行时加速（分离空闲链表、预分配池和细粒度锁）。
+ * - 它们不改变共享内存在持久化元数据中的布局，保持与现有 API 的兼容性。
+ */
+#define SPM_IP_POOL_COMMON_COUNT 4
+#define SPM_IP_POOL_COMMON_SIZES_INITIALIZER {16, 32, 64, 128}
+
+/* 运行时初始化/销毁接口（可选）
+ * 说明：
+ * - spm_ip_shm_init_runtime: 初始化进程内的加速结构（分离空闲链表、预分配池、细粒度锁）。
+ *   该函数为进程本地runtime结构分配内存，并基于共享内存元数据重建free-list缓存。
+ * - spm_ip_shm_teardown_runtime: 清理由 init 创建的进程内资源（释放 wrappers、锁等）。
+ *
+ * 这些函数为可选接口：spm_ip_create_shm / spm_ip_open_shm 的实现可以在内部调用它们，
+ * 也可以留给上层调用者根据需要显式调用。它们不会改变任何持久化元数据布局。
+ */
+SPM_IP_API spm_ip_error_t spm_ip_shm_init_runtime(spm_ip_shm_mgr_t* shm_mgr);
+SPM_IP_API spm_ip_error_t spm_ip_shm_teardown_runtime(spm_ip_shm_mgr_t* shm_mgr);
 
 /* 共享内存生命周期管理 */
 /* 创建共享内存
