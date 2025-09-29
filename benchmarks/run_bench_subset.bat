@@ -9,14 +9,14 @@ if "%OUTDIR%"=="" set "OUTDIR=.\bench_results\subset"
 if not exist "%OUTDIR%" mkdir "%OUTDIR%"
 
 rem locate bench binary (MSVC/Release layout)
-if exist ".\build\Release\spm_ip_named_alloc_bench_win.exe" (
-  set "BENCH=.\build\Release\spm_ip_named_alloc_bench_win.exe"
-) else if exist ".\build\benchmarks\Release\spm_ip_named_alloc_bench_win.exe" (
-  set "BENCH=.\build\benchmarks\Release\spm_ip_named_alloc_bench_win.exe"
+if exist ".\build\Debug\spm_ip_named_alloc_bench.exe" (
+  set "BENCH=.\build\Debug\spm_ip_named_alloc_bench.exe"
+) else if exist ".\win_build\Debug\spm_ip_named_alloc_bench.exe" (
+  set "BENCH=.\win_build\Debug\spm_ip_named_alloc_bench.exe"
 ) else if exist ".\build\Release\spm_ip_named_alloc_bench.exe" (
   set "BENCH=.\build\Release\spm_ip_named_alloc_bench.exe"
-) else if exist ".\build\benchmarks\Release\spm_ip_named_alloc_bench.exe" (
-  set "BENCH=.\build\benchmarks\Release\spm_ip_named_alloc_bench.exe"
+) else if exist ".\win_build\Release\spm_ip_named_alloc_bench.exe" (
+  set "BENCH=.\win_build\Release\spm_ip_named_alloc_bench.exe"
 ) else (
   echo Bench binary not found. Please build the project or set BENCH_BIN.
   exit /b 2
@@ -34,7 +34,7 @@ set "STRATEGIES=numeric fixed"
 if defined TOTAL_OVERRIDE (
   set "TOTAL=%TOTAL_OVERRIDE%"
 ) else (
-  set "TOTAL=1000000"
+  set "TOTAL=10000"
 )
 if defined REPEAT_OVERRIDE (
   set "REPEAT=%REPEAT_OVERRIDE%"

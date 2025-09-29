@@ -23,13 +23,12 @@ def find_bench_bin(cli_bin):
     if env_bin and os.path.exists(env_bin):
         return env_bin
     candidates = [
-        os.path.join(".", "benchmarks", "spm_ip_named_alloc_bench.exe"),
-        os.path.join(".", "benchmarks", "spm_ip_named_alloc_bench"),
-        os.path.join(".", "build", "benchmarks", "spm_ip_named_alloc_bench.exe"),
-        os.path.join(".", "build", "benchmarks", "spm_ip_named_alloc_bench"),
+        os.path.join(".", "build", "Debug", "spm_ip_named_alloc_bench.exe"),
         os.path.join(".", "build", "Release", "spm_ip_named_alloc_bench.exe"),
-        os.path.join(".", "build", "benchmarks", "Release", "spm_ip_named_alloc_bench.exe"),
-        os.path.join(".", "win_build", "benchmarks", "spm_ip_named_alloc_bench.exe"),
+        os.path.join(".", "win_build", "Debug", "spm_ip_named_alloc_bench.exe"),
+        os.path.join(".", "win_build", "Release", "spm_ip_named_alloc_bench.exe"),
+        os.path.join(".", "build", "spm_ip_named_alloc_bench"),
+        os.path.join(".", "linux_build", "spm_ip_named_alloc_bench"),
     ]
     for p in candidates:
         if os.path.exists(p) and os.access(p, os.X_OK):
@@ -124,7 +123,7 @@ def main():
 
     # auto-detect mode
     if mode == "auto":
-        if os.path.exists("./bench_results_subset"):
+        if os.path.exists("./subset"):
             mode = "subset"
         else:
             mode = "full"
