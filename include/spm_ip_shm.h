@@ -3,7 +3,80 @@
 
 #include <stddef.h>
 #include <stdbool.h>
+#include <stdint.h>
 
+#if defined(_MSC_VER)
+  /* MSVC */
+  #define SPM_IP_THREAD_LOCAL __declspec(thread)
+#elif defined(__GNUC__) || defined(__clang__)
+  /* GCC/Clang */
+  #define SPM_IP_THREAD_LOCAL __thread
+#else
+  /* C11 fallback */
+  #define SPM_IP_THREAD_LOCAL _Thread_local
+#endif
+
+/* Plan B 元数据扩展定义（阶段 B1）
+ * - 增加 per-class shared free-list heads (tagged pointers)
+ * - 增加 class availability bitmap
+ * - 可选回退锁数组
+ * - node_pools 描述若干固定大小池
+ * - capability_bits：平台能力与版本控制
+ *
+ * 访问这些扩展字段前必须基于 metadata_size/version 做兼容性检查。
+ */
+#define SPM_IP_NUM_CLASSES 8
+#define SPM_IP_BITMAP_WORDS ((SPM_IP_NUM_CLASSES + 63) / 64)
+#define SPM_IP_NUM_POOL_TYPES 5
+
+#ifndef SPM_IP_METADATA_HEADER_DEFINED
+#define SPM_IP_METADATA_HEADER_DEFINED
+
+struct spm_ip_metadata_header {
+    uint32_t magic;           /* 魔数，用于验证共享内存的有效性 */
+    uint16_t version_major;   /* 主版本号 */
+    uint16_t version_minor;   /* 次版本号 */
+    uint32_t checksum;        /* 校验和，用于验证元数据的完整性 */
+    uint64_t create_time;     /* 创建时间（毫秒） */
+
+    uint64_t total_size;      /* 共享内存总大小 */
+    uint64_t metadata_size;   /* 元数据区域大小（header + 可选扩展） */
+    uint64_t data_offset;     /* 数据区域起始偏移量 */
+
+    uint64_t free_size;       /* 空闲内存大小 */
+    uint64_t allocated_size;  /* 已分配内存大小 */
+    uint64_t alloc_count;     /* 分配计数 */
+    uint64_t free_list_head;  /* 空闲链表头部偏移量 */
+
+    uint32_t name_index_size; /* 名称索引区域大小 */
+    uint32_t name_index_count;/* 名称索引条目计数 */
+    uint32_t name_index_capacity; /* 名称索引区域容量 */
+    uint32_t name_bucket_count;    /* 名称哈希桶数量 */
+    uint64_t name_index_offset;    /* 名称索引区域偏移量 */
+
+    uint32_t sync_obj_count;       /* 同步对象计数（以字节计） */
+    uint32_t sync_obj_capacity;    /* 同步对象容量（以字节计） */
+    uint64_t sync_obj_offset;      /* 同步对象区域偏移量 */
+
+    uint32_t platform_id;          /* 平台标识符 */
+    uint32_t page_size;            /* 页面大小 */
+    uint64_t reserved;             /* 保留字段，用于未来扩展 */
+
+    /* ------------ Plan B 扩展字段（按需访问） ------------- */
+    uint64_t category_heads[SPM_IP_NUM_CLASSES]; /* tagged pointers（offset + small tag） */
+    uint64_t category_bitmap_words[SPM_IP_BITMAP_WORDS]; /* class availability bitmap */
+    uint32_t category_locks[SPM_IP_NUM_CLASSES]; /* optional fallback locks */
+
+    struct {
+        uint64_t pool_head_offset; /* 指向 data 区中池 head 的偏移（可为 0） */
+        uint32_t pool_block_size;  /* 池中块大小（字节） */
+        uint32_t pool_count;       /* 池中块数量（近似计数） */
+    } node_pools[SPM_IP_NUM_POOL_TYPES];
+
+    uint64_t capability_bits; /* 平台能力与版本控制位（位掩码） */
+};
+
+#endif /* SPM_IP_METADATA_HEADER_DEFINED */
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -35,8 +108,16 @@ typedef struct spm_ip_condition spm_ip_condition_t;    /* 条件变量类型 */
  * - 这些定义仅用于运行时加速（分离空闲链表、预分配池和细粒度锁）。
  * - 它们不改变共享内存在持久化元数据中的布局，保持与现有 API 的兼容性。
  */
-#define SPM_IP_POOL_COMMON_COUNT 4
-#define SPM_IP_POOL_COMMON_SIZES_INITIALIZER {16, 32, 64, 128}
+#define SPM_IP_POOL_COMMON_COUNT 5
+#define SPM_IP_POOL_COMMON_SIZES_INITIALIZER {16, 32, 64, 128, 256}
+
+/* Capability bits for metadata->capability_bits
+ * - Used by newer binaries to detect monitoring support without changing metadata layout.
+ * - These bits are advisory: runtime may opt-in to collect/compute these metrics.
+ */
+#define SPM_IP_CAP_MONITORING_B4_LATENCY      (1ULL << 0)
+#define SPM_IP_CAP_MONITORING_B4_THROUGHPUT   (1ULL << 1)
+#define SPM_IP_CAP_MONITORING_B4_PERCENTILES  (1ULL << 2)
 
 /* 运行时初始化/销毁接口（可选）
  * 说明：
@@ -49,6 +130,61 @@ typedef struct spm_ip_condition spm_ip_condition_t;    /* 条件变量类型 */
  */
 SPM_IP_API spm_ip_error_t spm_ip_shm_init_runtime(spm_ip_shm_mgr_t* shm_mgr);
 SPM_IP_API spm_ip_error_t spm_ip_shm_teardown_runtime(spm_ip_shm_mgr_t* shm_mgr);
+
+/* ------------------ Plan B (阶段 B2) 多级缓存与节点池接口 ------------------
+ *
+ * 本部分提供进程内/线程内缓存管理与统计接口。实现依赖于 metadata
+ * 中的 node_pools[] 和 category_heads[]（阶段 B1 已在 metadata 中扩展）。
+ *
+ * 主要函数：
+ *  - spm_ip_shm_cache_get_stats / spm_ip_shm_cache_reset : 监控统计
+ *  - spm_ip_shm_cache_flush : 将线程/进程本地缓存刷新回共享结构（best-effort）
+ *
+ * 这些接口是运行时可选的：调用者可在需要时查询/重置统计或手动触发缓存刷新。
+ */
+struct spm_ip_shm_cache_stats {
+    uint64_t l1_hits;
+    uint64_t l1_misses;
+    uint64_t l2_hits;
+    uint64_t l2_misses;
+    uint64_t l3_hits;
+    uint64_t l3_misses;
+    uint64_t cas_success;
+    uint64_t cas_fail;
+    uint64_t pool_push_count;
+    uint64_t pool_pop_count;
+    /* 检测到的潜在 ABA 事件计数（进程内统计，仅用于诊断） */
+    uint64_t aba_detected;
+
+    /* ------------------ B4 监控扩展（进程内，仅用于观测/诊断） ------------------
+     * 说明：
+     *  - 这些字段为进程内运行时统计（不会写回共享元数据），并使用进程内原子进行更新。
+     *  - 为了最小化埋点开销，延迟数据通过采样收集（sampling_rate_per_mille 表示千分率）。
+     *  - latency_* 字段以纳秒为单位；ops_per_sec 为近似的整数 ops/s。
+     */
+
+    /* 全局锁持有时间统计（采样计数与累计纳秒） */
+    uint64_t global_lock_hold_samples;
+    uint64_t global_lock_hold_total_ns;
+
+    /* 分配/释放操作延迟统计（采样计数与累计纳秒） */
+    uint64_t alloc_samples;
+    uint64_t alloc_total_ns;
+    uint64_t dealloc_samples;
+    uint64_t dealloc_total_ns;
+
+    /* 采样所得的延迟百分位（估算，单位：纳秒） */
+    uint64_t latency_p95_ns;
+    uint64_t latency_p99_ns;
+
+    /* 吞吐量近似值（ops/s）以及当前采样率（千分位，0..1000） */
+    uint64_t ops_per_sec;
+    uint32_t sampling_rate_per_mille;
+};
+
+SPM_IP_API spm_ip_error_t spm_ip_shm_cache_get_stats(spm_ip_shm_mgr_t* shm_mgr, struct spm_ip_shm_cache_stats* stats_out);
+SPM_IP_API spm_ip_error_t spm_ip_shm_cache_reset(spm_ip_shm_mgr_t* shm_mgr);
+SPM_IP_API spm_ip_error_t spm_ip_shm_cache_flush(spm_ip_shm_mgr_t* shm_mgr);
 
 /* 共享内存生命周期管理 */
 /* 创建共享内存

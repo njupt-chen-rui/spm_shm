@@ -245,10 +245,13 @@ int main(void) {
     struct cond_thread_args args = { cond1, mtx1, &progressed };
 
     // start child thread that will lock and wait
+    fprintf(stderr, "[DEBUG TEST] before pthread_create: cond1=%p mtx1=%p mtx2=%p args.mutex=%p progressed_addr=%p progressed=%d\n",
+            (void*)cond1, (void*)mtx1, (void*)mtx2, (void*)args.mutex, (void*)&progressed, progressed);
     if (pthread_create(&t, NULL, cond_thread, &args) != 0) {
         fprintf(stderr, "failed to create cond thread\n");
         return 1;
     }
+    fprintf(stderr, "[DEBUG TEST] after pthread_create: thread handle=%p\n", (void*)t);
 
     // wait until child reached waiting point
     int wait_loops = 0;

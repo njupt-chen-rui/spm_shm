@@ -5,6 +5,7 @@
  * Implements platform mapping, atomic helpers and simple wait/wake for Windows.
  */
 
+#include "spm_ip_shm.h"
 #include "spm_ip_shm_platform.h"
 
 #ifdef _WIN32
@@ -85,6 +86,15 @@ void platform_map_unmap_close(void* base, size_t size, void* handle) {
 void platform_flush(void* addr, size_t len) {
     if (!addr || len == 0) return;
     FlushViewOfFile(addr, (SIZE_T)len);
+}
+
+/* CPU/full memory barrier to enforce ordering between platform_flush() and atomic stores.
+ * Use this on Windows to ensure store-release semantics across threads/processes as required
+ * by the publish sequence (payload -> platform_flush -> platform_memory_barrier -> atomic_store).
+ */
+void platform_memory_barrier(void) {
+    /* MemoryBarrier is provided by Windows API and issues a full barrier. */
+    MemoryBarrier();
 }
 
 void platform_sleep_ms(int ms) {

@@ -484,3 +484,13 @@ message(STATUS "  Build type: ${CMAKE_BUILD_TYPE}")
 message(STATUS "  Install prefix: ${CMAKE_INSTALL_PREFIX}")
 message(STATUS "  Build tests: ${BUILD_TESTS}")
 message(STATUS "  Build examples: ${BUILD_EXAMPLES}")
+
+
+# Add ABA replay high-contention test (Plan B stage B3 verification)
+add_executable(spm_ip_aba_replay_test tests/test_aba_replay.c)
+# Ensure include path to project root so headers like "include/spm_ip_shm.h" resolve
+target_include_directories(spm_ip_aba_replay_test PRIVATE ${CMAKE_SOURCE_DIR})
+# Link against the static library target produced by the project (use the actual target name)
+target_link_libraries(spm_ip_aba_replay_test PRIVATE spm_xp_shm_static)
+# Register with CTest
+add_test(NAME SpmIpAbaReplayTest COMMAND spm_ip_aba_replay_test)

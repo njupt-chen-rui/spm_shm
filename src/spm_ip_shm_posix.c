@@ -94,6 +94,15 @@ void platform_flush(void* addr, size_t len) {
     msync(addr, len, MS_SYNC);
 }
 
+/* CPU/full memory barrier to enforce ordering between platform_flush() and atomic stores.
+ * Use this on POSIX to ensure store-release semantics across threads/processes as required
+ * by the publish sequence (payload -> platform_flush -> platform_memory_barrier -> atomic_store).
+ */
+#include <stdatomic.h>
+void platform_memory_barrier(void) {
+    atomic_thread_fence(memory_order_seq_cst);
+}
+
 void platform_sleep_ms(int ms) {
     if (ms <= 0) return;
     struct timespec ts;
