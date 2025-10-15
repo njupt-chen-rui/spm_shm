@@ -23,12 +23,15 @@
 #include <time.h>
 #include <errno.h>
 
+#define dbg_print(fmt, ...) printf("[Debug Info]: " fmt "\n", ##__VA_ARGS__)
+
 #define SPM_IP_MAGIC_NUMBER 0x534D5049u  /* 共享内存魔数，用于验证共享内存的有效性 */
 #define SPM_IP_VERSION_MAJOR 1           /* 主版本号 */
 #define SPM_IP_VERSION_MINOR 0           /* 次版本号 */
 #define SPM_IP_MIN_ALLOC_GRANULARITY 64  /* 最小分配粒度，所有分配的大小必须是此值的倍数 */
 #define SPM_IP_MIN_ALIGNMENT 8           /* 最小对齐要求，所有分配的地址必须按此值对齐 */
 #define SPM_IP_MIN_BLOCK_SIZE 128        /* 最小块大小，小于此值的分配会被合并到更大的块中 */
+#define SPM_IP_FREE_LIST_SIZE_NUM 8      /* 空闲链表大小种类数量，用于管理空闲内存块 */
 
 /* 元数据头部结构体（与设计文档匹配）
  * 该结构体位于共享内存的起始位置，包含了共享内存的所有管理信息。
@@ -711,6 +714,13 @@ static spm_ip_error_t find_sync_object_by_name(spm_ip_shm_mgr_t* mgr, const char
 /* Forward declarations for functions used before their definitions */
 static void spm_ip_recover_crashed_locks(spm_ip_shm_mgr_t* mgr);
 
+/* 输入空闲列表索引, 计算此空闲列表对应的最大空闲块大小 */
+static uint32_t get_free_list_max_size_from_index(uint32_t free_list_index) {
+    if(free_list_index >= SPM_IP_FREE_LIST_SIZE_NUM || free_list_index < 0) return 0;
+    if(free_list_index == SPM_IP_FREE_LIST_SIZE_NUM - 1) return 0xFFFFFFFFFFFFFFFF;
+    return SPM_IP_MIN_ALLOC_GRANULARITY << free_list_index;
+}
+
 /* 分配和初始化元数据函数
  * 初始化共享内存的元数据头部
  * 参数：
@@ -730,6 +740,7 @@ static void initialize_metadata(struct spm_ip_metadata_header* m, size_t total_s
     m->allocated_size = 0;
     m->alloc_count = 0;
     m->free_list_head = m->data_offset;
+    dbg_print("free_list_head=%llu", (unsigned long long)m->free_list_head);
 
     /* 在头部和数据区域之间为名称索引桶和同步目录保留区域。
      * 这避免了为桶数组使用分配器，并使重新哈希更简单。
@@ -814,6 +825,48 @@ static void initialize_metadata(struct spm_ip_metadata_header* m, size_t total_s
     m->checksum = calculate_metadata_checksum(m);
 }
 
+// 根据块大小获取合适的空闲链表索引
+static uint64_t get_free_list_index_from_size(size_t size) {
+  for (int i = 0; i < SPM_IP_FREE_LIST_SIZE_NUM; ++i) {
+    if (size <= get_free_list_max_size_from_index(i)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/* 从空闲链表中移除块 */
+static void remove_free_block(spm_ip_shm_mgr_t* mgr, struct spm_ip_block_header* blk) {
+    uint64_t* prev_ptr = NULL;
+    uint64_t* next_ptr = NULL;
+    if(blk->prev_offset == 0) {
+        uint64_t idx = get_free_list_index_from_size(blk->size);
+        if(idx == -1) {
+            dbg_print("remove_free_block: block size %zu not found in free list\n", blk->size);
+            return;
+        }
+        prev_ptr = (uint64_t*)((uintptr_t)mgr->base_address + mgr->metadata->free_list_head + idx * sizeof(uint64_t));
+    } else {
+        struct spm_ip_block_header* prev_blk = 
+            (struct spm_ip_block_header*)((uintptr_t)mgr->base_address + blk->prev_offset);
+        prev_ptr = &(prev_blk->next_offset);
+    }
+    if(blk->next_offset > 0) {
+        struct spm_ip_block_header* next_blk = 
+            (struct spm_ip_block_header*)((uintptr_t)mgr->base_address + blk->next_offset);
+        next_ptr = &(next_blk->prev_offset);
+    } else {
+        next_ptr = NULL;
+    }
+
+    if(prev_ptr != NULL) {
+        *prev_ptr = blk->next_offset;
+    }
+    if(next_ptr != NULL) {
+        *next_ptr = blk->prev_offset;
+    }
+}
+
 /* 简单分配器：使用边界标记的一遍首次适应算法 */
 /* 查找空闲块函数
  * 在共享内存中查找满足大小要求的空闲块
@@ -824,28 +877,23 @@ static void initialize_metadata(struct spm_ip_metadata_header* m, size_t total_s
  *   找到的空闲块头部指针，未找到返回 NULL
  */
 static struct spm_ip_block_header* find_free_block(spm_ip_shm_mgr_t* mgr, size_t actual_size) {
-    uintptr_t p = (uintptr_t)mgr->base_address + mgr->metadata->data_offset;
-    uintptr_t end = (uintptr_t)mgr->base_address + mgr->size;
-    while (p + sizeof(struct spm_ip_block_header) + sizeof(struct spm_ip_block_footer) <= end) {
-        struct spm_ip_block_header* hdr = (void*)p;
-        if (hdr->size == 0) {
-            /* 未初始化的区域：创建一个跨越剩余区域的单个空闲块 */
-            size_t remaining = end - p;
-            if (remaining < SPM_IP_MIN_BLOCK_SIZE) return NULL;
-            hdr->size = remaining;
-            hdr->flags = 0;
-            hdr->prev_offset = 0;
-            hdr->next_offset = 0;
-            hdr->checksum = calculate_checksum_bytes(hdr, sizeof(*hdr));
-            struct spm_ip_block_footer* f = (void*)(p + hdr->size - sizeof(*f));
-            f->size = hdr->size;
-            f->flags = hdr->flags;
-            f->checksum = calculate_checksum_bytes(f, sizeof(*f));
+    // 从空闲链表中查找合适的空闲块, 使用首次适配算法
+    uint64_t idx = get_free_list_index_from_size(actual_size);
+    if(idx == -1) return NULL;
+    uintptr_t free_list_head = (uintptr_t)mgr->base_address + mgr->metadata->free_list_head;
+    // 从小到大遍历空闲链表
+    while(idx < SPM_IP_FREE_LIST_SIZE_NUM){
+      uintptr_t free_list_begin = (free_list_head + idx * sizeof(uint64_t));
+      uint64_t curr_offset = *(uint64_t*)free_list_begin;
+      // 遍历当前空闲链表
+      while(curr_offset > 0) {
+        struct spm_ip_block_header* blk =
+            (struct spm_ip_block_header*)((uintptr_t)mgr->base_address + curr_offset);
+        if (blk->flags == 0 && blk->size >= actual_size) {
+            return blk;
         }
-        if (hdr->flags == 0 && hdr->size >= actual_size) {
-            return hdr;
-        }
-        p += hdr->size;
+      }
+      ++idx;
     }
     return NULL;
 }
@@ -856,26 +904,48 @@ static struct spm_ip_block_header* find_free_block(spm_ip_shm_mgr_t* mgr, size_t
  *   mgr - 共享内存管理器
  *   hdr - 要分割的块头部
  *   want - 需要的大小
+ *   split_blk - 分割后的剩余空闲块指针
  */
-static void split_block_if_needed(spm_ip_shm_mgr_t* mgr, struct spm_ip_block_header* hdr, size_t want) {
-    if (hdr->size >= want + SPM_IP_MIN_BLOCK_SIZE) {
-        uintptr_t base = (uintptr_t)hdr;
+static void split_block_if_needed(spm_ip_shm_mgr_t* mgr, struct spm_ip_block_header* hdr, size_t want, struct spm_ip_block_header** split_blk) {
+    if (hdr->size >= want + SPM_IP_MIN_ALLOC_GRANULARITY) {
         size_t remaining = hdr->size - want;
         hdr->size = want;
         hdr->checksum = calculate_checksum_bytes(hdr, sizeof(*hdr));
-        struct spm_ip_block_footer* f = (void*)(base + hdr->size - sizeof(*f));
-        f->size = hdr->size; f->flags = hdr->flags; f->checksum = calculate_checksum_bytes(f, sizeof(*f));
+        uintptr_t base = (uintptr_t)hdr;
+        struct spm_ip_block_footer* ftr = (struct spm_ip_block_footer*)(base + hdr->size - sizeof(*ftr));
+        ftr->size = hdr->size; 
+        ftr->flags = hdr->flags; 
+        ftr->checksum = calculate_checksum_bytes(ftr, sizeof(*ftr));
+
         /* 新的空闲块 */
-        struct spm_ip_block_header* newb = (void*)(base + hdr->size);
-        newb->size = remaining;
-        newb->flags = 0;
-        newb->prev_offset = ptr_to_offset(mgr, hdr);
-        newb->next_offset = hdr->next_offset;
-        newb->checksum = calculate_checksum_bytes(newb, sizeof(*newb));
-        struct spm_ip_block_footer* nf = (void*)((uintptr_t)newb + newb->size - sizeof(*nf));
-        nf->size = newb->size; nf->flags = newb->flags; nf->checksum = calculate_checksum_bytes(nf, sizeof(*nf));
-        hdr->next_offset = ptr_to_offset(mgr, newb);
+        *split_blk = (struct spm_ip_block_header*)(base + hdr->size);
+        (*split_blk)->size = remaining;
+        (*split_blk)->flags = 0;
+        (*split_blk)->prev_offset = 0;
+        (*split_blk)->next_offset = 0;
+        (*split_blk)->checksum = calculate_checksum_bytes(*split_blk, sizeof(struct spm_ip_block_header));
+        struct spm_ip_block_footer* split_ftr =
+            (struct spm_ip_block_footer*)((uintptr_t)(*split_blk) + (*split_blk)->size - sizeof(*split_ftr));
+        split_ftr->size = (*split_blk)->size;
+        split_ftr->flags = (*split_blk)->flags;
+        split_ftr->checksum =
+            calculate_checksum_bytes(split_ftr, sizeof(*split_ftr));
+    }else {
+        *split_blk = NULL;
     }
+}
+
+/* 添加空闲块到空闲链表 */
+static void insert_free_block(spm_ip_shm_mgr_t* mgr, struct spm_ip_block_header* hdr) {
+    if(hdr == NULL) return;
+    if(hdr->flags != 0) return;
+    uint64_t idx = get_free_list_index_from_size(hdr->size);
+    if(idx == -1) return;
+    uint64_t* free_list_head_ptr = (uint64_t*)((uintptr_t)mgr->base_address + mgr->metadata->free_list_head);
+    uint64_t* curr_head_ptr = (uint64_t*)(free_list_head_ptr + idx);
+    hdr->next_offset = *curr_head_ptr;
+    hdr->prev_offset = 0;
+    *curr_head_ptr = ptr_to_offset(mgr, (void*)hdr);
 }
 
 /* API implementations */
@@ -901,6 +971,37 @@ SPM_IP_API spm_ip_error_t spm_ip_create_shm(spm_ip_shm_mgr_t** shm_mgr, const ch
     mgr->platform_handle = handle;
     mgr->global_lock = (atomic_uint_t*)((uintptr_t)ptr + sizeof(*metadata)); /* place after header */
     *(mgr->global_lock) = 0;
+    
+    /* 初始化空闲链表 */
+    uint64_t* free_list_head_ptr = NULL;
+    free_list_head_ptr = (uint64_t*)((uintptr_t)mgr->base_address + mgr->metadata->free_list_head);
+    for(int idx = 0 ; idx < SPM_IP_FREE_LIST_SIZE_NUM - 1; ++idx){
+        *(free_list_head_ptr + idx) = 0;
+    }
+    // 初始时仅有一个大的空闲块，大小为整个共享内存区域
+    *(free_list_head_ptr + SPM_IP_FREE_LIST_SIZE_NUM - 1) =
+        mgr->metadata->free_list_head +
+        SPM_IP_FREE_LIST_SIZE_NUM * sizeof(uint64_t);
+
+    // 初始化空闲块
+    struct spm_ip_block_header* hdr =
+        (struct spm_ip_block_header*)((uintptr_t)mgr->base_address +
+                *(free_list_head_ptr + SPM_IP_FREE_LIST_SIZE_NUM - 1));
+    hdr->size = mgr->size - mgr->metadata->data_offset - SPM_IP_FREE_LIST_SIZE_NUM * sizeof(uint64_t);
+    hdr->flags = 0;
+    hdr->prev_offset = 0;
+    hdr->next_offset = 0;
+    hdr->checksum = calculate_checksum_bytes(hdr, sizeof(*hdr));
+    struct spm_ip_block_footer* ftr =
+        (struct spm_ip_block_footer*)((uintptr_t)mgr->base_address +
+        mgr->metadata->data_offset + SPM_IP_FREE_LIST_SIZE_NUM * sizeof(uint64_t) +
+        hdr->size - sizeof(*ftr));
+    ftr->size = hdr->size;
+    ftr->flags = hdr->flags;
+    ftr->checksum = calculate_checksum_bytes(ftr, sizeof(*ftr));
+
+    dbg_print("init chunk size=%zu", hdr->size);
+
     /* set name_buckets pointer */
     mgr->name_buckets = (struct spm_ip_hash_bucket*)((uintptr_t)ptr + metadata->name_index_offset);
     *shm_mgr = mgr;
@@ -984,16 +1085,28 @@ SPM_IP_API size_t spm_ip_get_shm_free_size(spm_ip_shm_mgr_t* shm_mgr) {
 
 SPM_IP_API spm_ip_error_t spm_ip_shm_allocate(spm_ip_shm_mgr_t* shm_mgr, const size_t size, void** address) {
     if (!shm_mgr || size==0 || address==NULL) return SPM_IP_FAILED;
+    dbg_print("try to allocate: %zu", size);
+
+    // 实际需要用到的内存块大小
     size_t actual = size + sizeof(struct spm_ip_block_header) + sizeof(struct spm_ip_block_footer);
     actual = align_up(actual, SPM_IP_MIN_ALLOC_GRANULARITY);
     /* acquire global lock */
     acquire_global_lock(shm_mgr);
+    // 通过空闲链表查找适合的空闲块
     struct spm_ip_block_header* blk = find_free_block(shm_mgr, actual);
     if (!blk) {
         release_global_lock(shm_mgr);
         return SPM_IP_FAILED;
     }
-    split_block_if_needed(shm_mgr, blk, actual);
+    // 将空闲块从空闲链表中移除
+    remove_free_block(shm_mgr, blk);
+    // 按需分割空闲块
+    struct spm_ip_block_header* split_blk = NULL;
+    split_block_if_needed(shm_mgr, blk, actual, &split_blk);
+    if (split_blk != NULL && split_blk->flags == 0) {
+        // 将分割后的块添加到空闲链表
+        insert_free_block(shm_mgr, split_blk);
+    }
     blk->flags = 1;
     blk->checksum = calculate_checksum_bytes(blk, sizeof(*blk));
     struct spm_ip_block_footer* f = (void*)((uintptr_t)blk + blk->size - sizeof(*f));
@@ -1008,32 +1121,107 @@ SPM_IP_API spm_ip_error_t spm_ip_shm_allocate(spm_ip_shm_mgr_t* shm_mgr, const s
     return SPM_IP_SUCCESS;
 }
 
+static void set_block_free(spm_ip_shm_mgr_t* shm_mgr, struct spm_ip_block_header* blk) {
+    blk->flags = 0;
+    blk->checksum = calculate_checksum_bytes(blk, sizeof(*blk));
+    struct spm_ip_block_footer* f =
+        (struct spm_ip_block_footer*)((uintptr_t)blk + blk->size - sizeof(*f));
+    f->flags = blk->flags;
+    f->checksum = calculate_checksum_bytes(f, sizeof(*f));
+}
+
+static void merge_free_blocks(spm_ip_shm_mgr_t* shm_mgr,
+                              struct spm_ip_block_header* blk,
+                              struct spm_ip_block_header** merged_blk) {
+  *merged_blk = blk;
+  
+  /* 尝试合并前一个块 */
+  // 判断是否存在前一个块
+  if ((uintptr_t)(*merged_blk) > (uintptr_t)shm_mgr->base_address +
+                           shm_mgr->metadata->free_list_head +
+                           SPM_IP_FREE_LIST_SIZE_NUM * sizeof(uint64_t)) {
+    struct spm_ip_block_footer* prev_footer =
+        (struct spm_ip_block_footer*)((uintptr_t)(*merged_blk) -
+                                      sizeof(struct spm_ip_block_footer));
+    struct spm_ip_block_header* prev_header =
+        (struct spm_ip_block_header*)((uintptr_t)(*merged_blk) - prev_footer->size);
+    // 检查前一个块是否空闲
+    if (prev_footer->flags == 0) {
+      // 从空闲链表上删除前一个块
+      remove_free_block(shm_mgr, prev_header);
+      // 合并前一个块和当前块
+      prev_header->size += (*merged_blk)->size;
+      prev_header->checksum = calculate_checksum_bytes(prev_header, sizeof(*prev_header));
+      *merged_blk = prev_header;
+      struct spm_ip_block_footer* ftr =
+          (struct spm_ip_block_footer*)((uintptr_t)(*merged_blk) + (*merged_blk)->size - sizeof(*ftr));
+      ftr->flags = (*merged_blk)->flags;
+      ftr->checksum = calculate_checksum_bytes(ftr, sizeof(*ftr));
+    }
+  }
+
+  /* 尝试合并后一个块 */
+  // 判断是否存在后一个块
+  if ((uintptr_t)(*merged_blk) + (*merged_blk)->size <
+      (uintptr_t)shm_mgr->base_address + shm_mgr->size) {
+    struct spm_ip_block_header* next_header =
+        (struct spm_ip_block_header*)((uintptr_t)(*merged_blk) + (*merged_blk)->size);
+    // 检查后一个块是否空闲
+    if (next_header->flags == 0) {
+      // 从空闲链表上删除后一个块
+      remove_free_block(shm_mgr, next_header);
+      // 合并后一个块和当前块
+      (*merged_blk)->size += next_header->size;
+      (*merged_blk)->checksum = calculate_checksum_bytes(*merged_blk, sizeof(**merged_blk));
+      struct spm_ip_block_footer* ftr =
+          (struct spm_ip_block_footer*)((uintptr_t)(*merged_blk) + (*merged_blk)->size - sizeof(*ftr));
+      ftr->flags = (*merged_blk)->flags;
+      ftr->checksum = calculate_checksum_bytes(ftr, sizeof(*ftr));
+    }
+  }
+}
+
 SPM_IP_API spm_ip_error_t spm_ip_shm_deallocate(spm_ip_shm_mgr_t* shm_mgr, void* address) {
     if (!shm_mgr || !address) return SPM_IP_FAILED;
+    dbg_print("try to deallocate %p", address);
+    
     struct spm_ip_block_header* blk = (void*)((uintptr_t)address - sizeof(struct spm_ip_block_header));
     /* basic validation */
     if ((uintptr_t)blk < (uintptr_t)shm_mgr->base_address + shm_mgr->metadata->data_offset ||
-        (uintptr_t)blk >= (uintptr_t)shm_mgr->base_address + shm_mgr->size) return SPM_IP_FAILED;
+        (uintptr_t)blk >= (uintptr_t)shm_mgr->base_address + shm_mgr->size) 
+        return SPM_IP_FAILED;
+    
     /* lock */
-    uint32_t expected=0;
-    while (!atomic_compare_exchange_weak((atomic_uint_t*)shm_mgr->global_lock, &expected, 1)) {
-        expected=0;
-        platform_specific_wait(shm_mgr->global_lock, 1);
-    }
+    acquire_global_lock(shm_mgr);
+
     if (blk->flags != 1) {
-        atomic_store((atomic_uint_t*)shm_mgr->global_lock, 0);
+        release_global_lock(shm_mgr);
         return SPM_IP_FAILED;
     }
-    blk->flags = 0;
-    blk->checksum = calculate_checksum_bytes(blk, sizeof(*blk));
-    struct spm_ip_block_footer* f = (void*)((uintptr_t)blk + blk->size - sizeof(*f));
-    f->flags = blk->flags; f->checksum = calculate_checksum_bytes(f, sizeof(*f));
+
+    // 将内存块标记为free
+    set_block_free(shm_mgr, blk);
+    struct spm_ip_block_header* merged_blk = NULL;
+    // 合并相邻的内存块
+    merge_free_blocks(shm_mgr, blk, &merged_blk);
+    if (merged_blk != NULL) {
+      // 将合并后的块添加到空闲链表
+      insert_free_block(shm_mgr, merged_blk);
+    } else {
+      dbg_print("Deallocated %zu bytes Failed",
+                blk->size - sizeof(*blk) - sizeof(struct spm_ip_block_footer));
+      release_global_lock(shm_mgr);
+      return SPM_IP_FAILED;
+    }
+    
+    // 修改shm_mgr的元数据
     shm_mgr->metadata->free_size += blk->size;
     shm_mgr->metadata->allocated_size -= blk->size;
-    if (shm_mgr->metadata->alloc_count>0) shm_mgr->metadata->alloc_count--;
+    if (shm_mgr->metadata->alloc_count > 0) shm_mgr->metadata->alloc_count--;
     shm_mgr->metadata->checksum = calculate_metadata_checksum(shm_mgr->metadata);
-    atomic_store((atomic_uint_t*)shm_mgr->global_lock, 0);
-    platform_specific_wake(shm_mgr->global_lock, 1);
+
+    // unlock
+    release_global_lock(shm_mgr);
     return SPM_IP_SUCCESS;
 }
 
